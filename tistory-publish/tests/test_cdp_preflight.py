@@ -1,14 +1,18 @@
 import ast
+import http.client
 import importlib.util
+from io import BytesIO
 import json
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
 import time
 import tempfile
 import unittest
+import urllib.error
 import warnings
 from unittest.mock import Mock, patch
 
@@ -73,6 +77,31 @@ class PreflightTests(unittest.TestCase):
         self.assertNotIn('PRIVATE', str(logs))
         self.assertIn('stage=attach status=failed', logs[0])
         diag.assert_called_once()
+
+    def test_attach_failure_uses_only_caller_timeout_type_and_bounded_elapsed(self):
+        class FakePlaywrightTimeout(Exception):
+            pass
+
+        lookalike = type('TimeoutError', (Exception,), {})
+        details = 'TimeoutError ws://secret/?token=PASSWORD /private/path'
+        for error, reason, end, elapsed in [
+                (FakePlaywrightTimeout(details), 'timeout', 10.25, 250),
+                (FakePlaywrightTimeout(details), 'timeout', 81, 60000),
+                (TimeoutError(details), 'other', 10.5, 500),
+                (lookalike(details), 'other', 10.125, 125),
+                (RuntimeError(details), 'other', 10, 0)]:
+            with self.subTest(error=type(error), elapsed=elapsed):
+                chromium, logs = Mock(), []
+                chromium.connect_over_cdp.side_effect = error
+                with patch.object(cdp.time, 'monotonic', side_effect=[10, end]), \
+                        patch.object(cdp, 'run_diagnostics') as diag:
+                    with self.assertRaisesRegex(RuntimeError, '^publish/cdp-attach-failed$'):
+                        cdp.connect_preflight(chromium, 43210, 12345, logs.append,
+                                              playwright_timeout_error=FakePlaywrightTimeout)
+                chromium.connect_over_cdp.assert_called_once_with('http://127.0.0.1:43210', timeout=12345)
+                diag.assert_called_once_with(43210, logs.append)
+                self.assertEqual(logs, [f'CDP stage=attach status=failed duration_ms={elapsed} '
+                                        f'timeout_ms=12345 reason={reason}'])
 
     def test_operator_interrupts_propagate_at_attach_and_diagnostic(self):
         chromium = Mock()
@@ -143,19 +172,46 @@ class PreflightTests(unittest.TestCase):
         self.assertNotIn('SECRET', json.dumps(records))
         self.assertTrue(all(r['status'] == 'unknown' for r in records))
 
-    def test_list_failure_and_oversized_list_do_not_expose_exception(self):
-        for opener in (Mock(), list_opener([])):
-            opener.open.side_effect = RuntimeError('SECRET')
-            records = []
-            with patch.object(cdp.urllib.request, 'build_opener', return_value=opener):
-                cdp.diagnose_targets(1, records.append)
-            self.assertEqual(records, [{'stage': 'target_list', 'status': 'unknown', 'reason': 'list_unavailable'}])
-        opener = list_opener([])
-        opener.open.return_value.read.return_value = b' ' * (cdp.MAX_LIST_BYTES + 1)
-        with patch.object(cdp.urllib.request, 'build_opener', return_value=opener):
-            records = []
-            cdp.diagnose_targets(1, records.append)
-        self.assertEqual(records[0]['reason'], 'list_unavailable')
+    def test_list_failures_are_bounded_and_stop_without_probing_or_retrying(self):
+        http_error = urllib.error.HTTPError('http://SECRET', 503, 'SECRET', None, BytesIO(b'SECRET'))
+        self.addCleanup(http_error.close)
+        for stage, failure, reason in [
+                ('open', TimeoutError('SECRET'), 'timeout'),
+                ('open', urllib.error.URLError(socket.timeout('SECRET')), 'timeout'),
+                ('read', socket.timeout('SECRET'), 'timeout'),
+                ('open', urllib.error.URLError(ConnectionRefusedError('SECRET')), 'transport_error'),
+                ('open', urllib.error.URLError('SECRET timed out'), 'transport_error'),
+                ('open', ConnectionResetError('SECRET'), 'transport_error'),
+                ('read', http.client.IncompleteRead(b'SECRET'), 'transport_error'),
+                ('open', http_error, 'http_error'),
+                ('body', b' ' * (cdp.MAX_LIST_BYTES + 1), 'oversize'),
+                ('body', b'[{"title":"SECRET"}', 'invalid_json'),
+                ('body', b'["SECRET\xff"]', 'invalid_json'),
+                ('body', b'{"title":"SECRET"}', 'invalid_shape'),
+                ('open', RuntimeError('SECRET'), 'list_unavailable')]:
+            with self.subTest(stage=stage, reason=reason):
+                records, connect = [], Mock()
+                opener = list_opener([])
+                read = opener.open.return_value.read
+                if stage == 'open':
+                    opener.open.side_effect = failure
+                elif stage == 'read':
+                    read.side_effect = failure
+                else:
+                    read.return_value = failure
+                with patch.object(cdp.time, 'monotonic', side_effect=[10, 10.25, 10.5]), \
+                        patch.object(cdp.urllib.request, 'build_opener', return_value=opener), \
+                        patch.object(cdp, 'probe_target') as probe:
+                    cdp.diagnose_targets(43210, records.append, connect)
+                opener.open.assert_called_once_with('http://127.0.0.1:43210/json/list', timeout=.75)
+                if stage == 'open':
+                    read.assert_not_called()
+                else:
+                    read.assert_called_once_with(cdp.MAX_LIST_BYTES + 1)
+                probe.assert_not_called()
+                connect.assert_not_called()
+                self.assertEqual(records, [{'stage': 'target_list', 'status': 'unknown', 'reason': reason,
+                                            'duration_ms': 500}])
 
     def test_worker_hard_deadline_reaps_stuck_process_preserves_completed_records(self):
         # Local synthetic Python process only: no browser, socket or network.
@@ -207,11 +263,27 @@ class PreflightTests(unittest.TestCase):
         self.assertIs(run.call_args.kwargs['stderr'], subprocess.DEVNULL)
         self.assertEqual(run.call_args.kwargs['timeout'], 5)
 
+    def test_worker_list_failure_relay_requires_allowlisted_reason_and_valid_duration(self):
+        record = {'stage': 'target_list', 'status': 'SECRET', 'reason': 'invalid_json', 'duration_ms': 42,
+                  'url': 'http://SECRET', 'id': 'ABC123', 'title': 'PRIVATE', 'body': 'PASSWORD'}
+        records = [{'stage': 'target_list', 'reason': 'timeout'},
+                   dict(record, reason='SECRET'), dict(record, duration_ms=True),
+                   dict(record, duration_ms=42.0), dict(record, duration_ms='42'),
+                   dict(record, duration_ms=-1), dict(record, duration_ms=60001),
+                   dict(record, duration_ms=None), record]
+        result = subprocess.CompletedProcess([], 0, stdout='\n'.join(map(json.dumps, records)).encode())
+        logs = []
+        with patch.object(cdp.subprocess, 'run', return_value=result):
+            cdp.run_diagnostics(43210, logs.append)
+        self.assertEqual(logs[:-1], ['CDP diagnostic stage=target_list status=unknown '
+                                     'reason=invalid_json duration_ms=42'])
+        self.assertIn('stage=complete status=unknown reason=finished', logs[-1])
+
     def test_invalid_timeout_and_port_fail_before_python_or_browser_access(self):
         with tempfile.NamedTemporaryFile(mode='w', suffix='.html') as body:
             body.write('<p>offline test</p>')
             body.flush()
-            env = dict(os.environ, ALLOW_DIRECT_TISTORY_PUBLISH='1', TISTORY_SEO_CHECK='off',
+            env = dict(PATH=os.defpath, ALLOW_DIRECT_TISTORY_PUBLISH='1', TISTORY_SEO_CHECK='off',
                        TISTORY_CDP_PORT='43210', TISTORY_CDP_CONNECT_TIMEOUT_MS='15000',
                        REQUIRE_PUBLIC_IMAGE_FIGURES='0', TISTORY_SEO_MIN_BODY_CHARS='1000')
             for option, value in [('--cdp-connect-timeout-ms', '0'), ('--cdp-connect-timeout-ms', '60001'),
@@ -229,7 +301,15 @@ class PreflightTests(unittest.TestCase):
         with warnings.catch_warnings():
             warnings.simplefilter('ignore', SyntaxWarning)
             warnings.simplefilter('ignore', DeprecationWarning)
-            ast.parse(embedded, feature_version=(3, 9))
+            tree = ast.parse(embedded, feature_version=(3, 9))
+        self.assertTrue(any(isinstance(node, ast.ImportFrom) and node.module == 'playwright.sync_api'
+                            and any(name.name == 'TimeoutError' and name.asname == 'PwTimeout' for name in node.names)
+                            for node in ast.walk(tree)))
+        attach_call = next(node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                           and isinstance(node.func, ast.Name) and node.func.id == 'connect_preflight')
+        self.assertTrue(any(keyword.arg == 'playwright_timeout_error'
+                            and isinstance(keyword.value, ast.Name) and keyword.value.id == 'PwTimeout'
+                            for keyword in attach_call.keywords))
         self.assertEqual(source.count('connect_preflight(p.chromium,'), 1)
         self.assertNotIn('connect_over_cdp(', source)
         self.assertNotIn('cleanup_newpost_targets', source)

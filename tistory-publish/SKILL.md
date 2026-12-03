@@ -256,4 +256,6 @@ templates/my-template/
 
 발행 잠금 뒤 에디터 생성·로그인 전에 실제 연결을 확인합니다. 실패 시 최대 5초의 별도 프로세스에서 최대 8개 target을 target당 750ms 이내로 진단하고 `publish/cdp-attach-failed`로 중단합니다. 선택 `websocket-client`가 있으면 직접 page 채널의 상수 평가 응답으로 `responsive`를 확인하며, 연결 후 평가 시간 초과는 `unresponsive`, 모듈 부재·전송/평가 오류·지원 밖 종류·예산 소진은 `unknown`입니다. HTTP/target 목록 응답만으로 건강하다고 판정하지 않습니다.
 
-단계·시간·제한된 id/type·상태만 기록하고 URL 전체(origin/path 포함), 제목, 원시 예외 등은 생략합니다. 기존 탭 자동 종료·reload·브라우저 재시작은 하지 않습니다. 기존 URL 기반 newpost 정리는 제거했고, 발행 잠금과 기존 게이트·실행 소유 target의 성공 후 정리는 유지합니다. 레거시 발행/로그인 경로는 변경하지 않습니다. 과거 장애 target은 확인되지 않았으며 진단 타임아웃으로 원인 탭을 확정하지 않습니다. 상세 제한은 README의 CDP 연결 preflight 절을 따릅니다.
+attach 실패 로그에는 적용한 `timeout_ms`, 호출 소요 시간, `timeout`(Playwright `TimeoutError`) 또는 `other`를 기록합니다. `/json/list` 조회 실패 로그에는 조회 소요 시간과 고정 사유를 기록하고 개별 target 진단을 건너뜁니다.
+
+진단 로그는 단계·시간·제한된 id/type·상태·고정 사유만 기록하고 URL 전체(origin/path 포함), 제목, 원시 예외 등은 생략합니다. 기존 탭 자동 종료·reload·브라우저 재시작은 하지 않습니다. 기존 URL 기반 newpost 정리는 제거했고, 발행 잠금과 기존 게이트·실행 소유 target의 성공 후 정리는 유지합니다. 레거시 발행/로그인 경로는 변경하지 않습니다. 과거 장애 target은 확인되지 않았으며 진단 타임아웃으로 원인 탭을 확정하지 않습니다. 상세 제한은 README의 CDP 연결 preflight 절을 따릅니다.

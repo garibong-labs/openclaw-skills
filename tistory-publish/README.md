@@ -269,9 +269,10 @@ Daum Trends처럼 이미지 3장이 글의 핵심 산출물인 파이프라인�
 
 현재 `publish-post.sh`는 발행 잠금을 획득한 뒤, 에디터 탭 생성·로그인 복구 전에 실제 `connect_over_cdp`를 한 번 수행합니다. 기본 제한 시간은 **15000ms**이며 `--cdp-connect-timeout-ms N` 또는 `TISTORY_CDP_CONNECT_TIMEOUT_MS`로 **1000~60000ms** 범위에서 설정합니다(CLI 우선). 성공한 연결을 그대로 재사용합니다. HTTP `/json/version` 응답이나 target 목록만으로 연결 성공을 판정하지 않습니다.
 
-실패하면 `CDP stage=attach status=failed duration_ms=...`를 기록하고, `scripts/cdp_preflight.py`의 별도 진단 프로세스를 **총 5초**까지만 실행한 뒤 `{"success": false, "error": "publish/cdp-attach-failed"}`로 중단합니다. 이 시간은 잠금 대기나 Playwright 시작 시간이 아니라 attach 호출과 실패 진단 각각의 제한입니다. 성공 로그도 연결 단계와 소요 시간을 기록합니다.
+실패하면 `CDP stage=attach status=failed duration_ms=... timeout_ms=... reason=...`을 기록합니다. `timeout_ms`는 실제 호출에 적용한 제한 시간이며, 사유는 Playwright의 `TimeoutError`일 때 `timeout`, 그 외에는 `other`입니다. 이어서 `scripts/cdp_preflight.py`의 별도 진단 프로세스를 **총 5초**까지만 실행한 뒤 `{"success": false, "error": "publish/cdp-attach-failed"}`로 중단합니다. 성공 로그에도 연결 단계와 호출 소요 시간을 기록합니다.
 
 - `/json/list` 조회는 최대 750ms, 응답 크기는 256KiB, 진단 대상은 목록 순서대로 최대 8개입니다. 초과 대상 수를 기록합니다.
+- 목록 조회에 실패하면 `stage=target_list status=unknown`에 조회 자체의 `duration_ms`와 고정 사유를 기록하고 대상 진단을 건너뜁니다. 사유는 `timeout`(전송 오류에 감싸진 시간 초과 포함), `transport_error`, `http_error`, `oversize`, `invalid_json`(디코딩 실패 포함), `invalid_shape`, `list_unavailable`(기타 오류) 중 하나입니다. attach와 목록 조회의 실패 소요 시간은 0~60000ms 정수로 제한합니다.
 - 선택 모듈 `websocket-client`가 이미 있으면 page target의 **직접 WebSocket 채널**에서 상수 `1`만 평가합니다. Playwright의 실패한 전체 브라우저 연결이나 비공개 API에 의존하지 않습니다. 새 필수 의존성이나 자동 설치는 없습니다.
 - target당 연결·평가 합계 최대 750ms이며 전체 5초 잔여 예산을 넘기지 않습니다. 별도 프로세스 제한이 모듈 import, HTTP 읽기, 전송 내부 지연도 제한합니다. 타임아웃 전 완료된 진단은 보존합니다.
 - `responsive`: 직접 평가 응답을 확인함. `unresponsive`: 직접 채널 연결 후 평가 응답을 제한 시간 안에 받지 못함. 이는 관측 시점의 타임아웃이며 해당 탭이 전체 attach 실패의 원인이라는 증거는 아닙니다.
