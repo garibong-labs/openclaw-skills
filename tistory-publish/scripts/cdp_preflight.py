@@ -86,8 +86,11 @@ def read_target_list(port, deadline):
         with opener.open('http://127.0.0.1:{}/json/list'.format(port),
                          timeout=min(TARGET_TIMEOUT_S, deadline - time.monotonic())) as response:
             raw = response.read(MAX_LIST_BYTES + 1)
-        if len(raw) > MAX_LIST_BYTES:
-            return None, 'oversize'
+            if len(raw) > MAX_LIST_BYTES:
+                return None, 'oversize'
+            # A bounded read can return a short fixed-length body without raising.
+            if response.length is not None and response.length > 0:
+                return None, 'transport_error'
         try:
             targets = json.loads(raw)
         except (ValueError, RecursionError):

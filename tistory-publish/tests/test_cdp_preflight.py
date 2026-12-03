@@ -46,6 +46,7 @@ class Socket:
 
 def list_opener(targets):
     response = Mock()
+    response.length = 0
     response.read.return_value = json.dumps(targets).encode()
     response.__enter__ = Mock(return_value=response)
     response.__exit__ = Mock(return_value=False)
@@ -212,6 +213,36 @@ class PreflightTests(unittest.TestCase):
                 connect.assert_not_called()
                 self.assertEqual(records, [{'stage': 'target_list', 'status': 'unknown', 'reason': reason,
                                             'duration_ms': 500}])
+
+    def test_target_list_http_response_framing(self):
+        targets = [{'id': 'AA', 'type': 'page'}]
+        valid = json.dumps(targets).encode()
+        invalid = b'[{"id":'
+        oversize = b' ' * (cdp.MAX_LIST_BYTES + 1)
+        chunked = b'%x\r\n%s\r\n0\r\n\r\n' % (len(valid), valid)
+        for case, headers, body, expected in [
+                ('truncated_invalid_json', b'Content-Length: 100', invalid, (None, 'transport_error')),
+                ('truncated_valid_json', b'Content-Length: 100', valid, (None, 'transport_error')),
+                ('complete_invalid_json', b'Content-Length: %d' % len(invalid), invalid, (None, 'invalid_json')),
+                ('complete_list', b'Content-Length: %d' % len(valid), valid, (targets, None)),
+                ('oversize_with_bytes_remaining', b'Content-Length: %d' % (len(oversize) + 1),
+                 oversize, (None, 'oversize')),
+                ('lengthless_list', b'Connection: close', valid, (targets, None)),
+                ('chunked_ignores_length', b'Transfer-Encoding: chunked\r\nContent-Length: 100',
+                 chunked, (targets, None))]:
+            with self.subTest(case=case):
+                stream = BytesIO(b'HTTP/1.1 200 OK\r\n' + headers + b'\r\n\r\n' + body)
+                response = http.client.HTTPResponse(Mock(makefile=Mock(return_value=stream)))
+                self.addCleanup(response.close)
+                response.begin()
+                opener = Mock()
+                opener.open.return_value = response
+                with patch.object(cdp.urllib.request, 'build_opener', return_value=opener), \
+                        patch.object(response, 'read', wraps=response.read) as read:
+                    result = cdp.read_target_list(43210, time.monotonic() + 1)
+                opener.open.assert_called_once()
+                read.assert_called_once_with(cdp.MAX_LIST_BYTES + 1)
+                self.assertEqual(result, expected)
 
     def test_worker_hard_deadline_reaps_stuck_process_preserves_completed_records(self):
         # Local synthetic Python process only: no browser, socket or network.
