@@ -1,9 +1,12 @@
 """Bounded attach and read-only target diagnostics (Python 3.9+)."""
+import http.client
 import json
 import re
+import socket
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -11,6 +14,15 @@ DIAGNOSTIC_BUDGET_S = 5.0
 TARGET_TIMEOUT_S = 0.75
 MAX_TARGETS = 8
 MAX_LIST_BYTES = 262144
+MAX_DURATION_MS = 60000
+# socket.timeout is a distinct class on Python 3.9.
+LIST_TIMEOUT_ERRORS = (TimeoutError, socket.timeout)
+LIST_FAILURE_REASONS = ('timeout', 'transport_error', 'http_error', 'oversize',
+                        'invalid_json', 'invalid_shape', 'list_unavailable')
+
+
+def bounded_duration_ms(started):
+    return min(MAX_DURATION_MS, max(0, int((time.monotonic() - started) * 1000)))
 
 
 def safe_target(target):
@@ -67,21 +79,44 @@ def probe_target(port, target_id, connect, deadline, timeout_error):
                 pass
 
 
-def diagnose_targets(port, emit, connect=None, timeout_error=TimeoutError):
-    deadline = time.monotonic() + DIAGNOSTIC_BUDGET_S
+def read_target_list(port, deadline):
     try:
         # No proxies, redirects, arbitrary browser-advertised endpoints or metadata logs.
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
         with opener.open('http://127.0.0.1:{}/json/list'.format(port),
                          timeout=min(TARGET_TIMEOUT_S, deadline - time.monotonic())) as response:
             raw = response.read(MAX_LIST_BYTES + 1)
-        if len(raw) > MAX_LIST_BYTES:
-            raise ValueError()
-        targets = json.loads(raw)
-        if not isinstance(targets, list):
-            raise ValueError()
+            if len(raw) > MAX_LIST_BYTES:
+                return None, 'oversize'
+            # A bounded read can return a short fixed-length body without raising.
+            if response.length is not None and response.length > 0:
+                return None, 'transport_error'
+        try:
+            targets = json.loads(raw)
+        except (ValueError, RecursionError):
+            return None, 'invalid_json'
+    except urllib.error.HTTPError:
+        return None, 'http_error'
+    except urllib.error.URLError as exc:
+        return None, 'timeout' if isinstance(exc.reason, LIST_TIMEOUT_ERRORS) else 'transport_error'
+    except LIST_TIMEOUT_ERRORS:
+        return None, 'timeout'
+    except (OSError, http.client.HTTPException):
+        return None, 'transport_error'
     except Exception:
-        emit({'stage': 'target_list', 'status': 'unknown', 'reason': 'list_unavailable'})
+        return None, 'list_unavailable'
+    if not isinstance(targets, list):
+        return None, 'invalid_shape'
+    return targets, None
+
+
+def diagnose_targets(port, emit, connect=None, timeout_error=TimeoutError):
+    list_started = time.monotonic()
+    deadline = list_started + DIAGNOSTIC_BUDGET_S
+    targets, list_failure = read_target_list(port, deadline)
+    if list_failure is not None:
+        emit({'stage': 'target_list', 'status': 'unknown', 'reason': list_failure,
+              'duration_ms': bounded_duration_ms(list_started)})
         return
     for target in targets[:MAX_TARGETS]:
         if not isinstance(target, dict):
@@ -138,11 +173,14 @@ def run_diagnostics(port, log):
                                           'constant_evaluation', 'evaluation_timeout', 'evaluation_error',
                                           'event_limit', 'invalid_response', 'transport_timeout', 'transport_error'):
                     continue
-                if type(safe['duration_ms']) is not int or not 0 <= safe['duration_ms'] <= 60000:
+                if type(safe['duration_ms']) is not int or not 0 <= safe['duration_ms'] <= MAX_DURATION_MS:
                     continue
                 log('CDP diagnostic ' + json.dumps(safe, sort_keys=True))
-            elif record.get('stage') == 'target_list' and record.get('reason') == 'list_unavailable':
-                log('CDP diagnostic stage=target_list status=unknown reason=list_unavailable')
+            elif record.get('stage') == 'target_list':
+                list_failure, duration = record.get('reason'), record.get('duration_ms')
+                if list_failure in LIST_FAILURE_REASONS and type(duration) is int and 0 <= duration <= MAX_DURATION_MS:
+                    log('CDP diagnostic stage=target_list status=unknown reason={} duration_ms={}'.format(
+                        list_failure, duration))
             elif record.get('stage') == 'target_summary':
                 count, omitted = record['enumerated'], record['omitted']
                 if type(count) is int and type(omitted) is int and 0 <= count <= MAX_TARGETS and omitted >= 0:
@@ -153,13 +191,16 @@ def run_diagnostics(port, log):
         reason, int((time.monotonic() - started) * 1000)))
 
 
-def connect_preflight(chromium, port, timeout_ms, log):
+def connect_preflight(chromium, port, timeout_ms, log, *, playwright_timeout_error=None):
     """Return the one real Playwright connection, or fail before any editor access."""
     started = time.monotonic()
     try:
         browser = chromium.connect_over_cdp('http://127.0.0.1:{}'.format(port), timeout=timeout_ms)
-    except Exception:
-        log('CDP stage=attach status=failed duration_ms={}'.format(int((time.monotonic() - started) * 1000)))
+    except Exception as exc:
+        timed_out = playwright_timeout_error is not None and isinstance(exc, playwright_timeout_error)
+        reason = 'timeout' if timed_out else 'other'
+        log('CDP stage=attach status=failed duration_ms={} timeout_ms={} reason={}'.format(
+            bounded_duration_ms(started), timeout_ms, reason))
         try:
             run_diagnostics(port, log)
         except Exception:

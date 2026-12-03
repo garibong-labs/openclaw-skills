@@ -2028,7 +2028,8 @@ if mk_images.enabled:
 with sync_playwright() as p:
     log('Preflight: Playwright CDP attach')
     try:
-        browser = connect_preflight(p.chromium, int(CDP_PORT), CDP_CONNECT_TIMEOUT_MS, log)
+        browser = connect_preflight(p.chromium, int(CDP_PORT), CDP_CONNECT_TIMEOUT_MS, log,
+                                    playwright_timeout_error=PwTimeout)
     except RuntimeError:
         fail('publish/cdp-attach-failed')
 
