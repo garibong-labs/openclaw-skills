@@ -1,0 +1,333 @@
+"""Test interpreter for the unmodified shell entry points and exact-target worker."""
+
+import builtins
+import fcntl
+import io
+import json
+import os
+from pathlib import Path
+import runpy
+import socket
+import subprocess
+import sys
+import time
+from types import ModuleType, SimpleNamespace
+import urllib.request
+
+ROOT = Path(os.environ['TAB_TEST_ROOT'])
+SCENARIO = os.environ['TAB_TEST_SCENARIO']
+BLOG = os.environ['TAB_TEST_BLOG']
+PORT = os.environ['TAB_TEST_PORT']
+ORIGIN = f'https://{BLOG}'
+POST = ORIGIN + '/123'
+TITLE = 'Fixture post'
+WORKER = 'cdp_owned_tab_cleanup.py'
+SECRET = 'fixture-sensitive-metadata'
+
+
+def event(kind, *details):
+    with (ROOT / 'events').open('a') as stream:
+        stream.write(json.dumps([kind, *details]) + '\n')
+
+
+def targets():
+    return json.loads((ROOT / 'targets').read_text())
+
+
+def save_targets(value):
+    (ROOT / 'targets').write_text(json.dumps(value))
+
+
+def forbidden(*args, **kwargs):
+    raise AssertionError('real network or unscoped close attempted by fixture')
+
+
+class Response(io.BytesIO):
+    def __init__(self, payload):
+        super().__init__(payload)
+        self.status = 200
+        self.headers = {'Content-Length': str(len(payload))}
+
+
+def fetch(request, *, timeout):
+    url = request.full_url
+    if url == ORIGIN + '/rss':
+        return Response(b'<rss><channel/></rss>')
+    assert url == POST, url
+    event('verify_public')
+    body = 'short' if SCENARIO in ('legacy-warning', 'public-fail') else 'a' * 150
+    return Response(f'<article>{body}</article>'.encode())
+
+
+class TabList:
+    def open(self, url, *, timeout):
+        root = f'http://127.0.0.1:{PORT}/json/'
+        assert url.startswith(root), url
+        path = url[len(root):]
+        pages = targets()
+        if path == 'list':
+            event('list')
+            if SCENARIO == 'disconnected':
+                raise ConnectionError(SECRET)
+            if (SCENARIO == 'malformed-before' or
+                    (SCENARIO == 'malformed-after' and len(pages) == 1)):
+                return Response(b'[{"id":"user","title":"fixture-sensitive-metadata"}]')
+            return Response(json.dumps(pages).encode())
+        assert path.startswith('close/'), path
+        target_id = path.split('/')[1]
+        assert target_id.startswith('owned-'), target_id
+        state_path = ROOT / 'evidence' / 'state.json'
+        state = json.loads(state_path.read_text()) if state_path.exists() else None
+        lock_path = Path(f'/tmp/tistory-publish-{BLOG}.lock')
+        held = False
+        if lock_path.exists():
+            with lock_path.open() as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    held = True
+        event('close', target_id, state, held)
+        if SCENARIO != 'ack-only':
+            save_targets([page for page in pages if page['id'] != target_id])
+        return Response(b'Target is closing')
+
+
+class Locator:
+    def __init__(self, page, selector):
+        self.page = page
+        self.selector = selector
+        self.first = self
+
+    def count(self):
+        return int('visible' in self.selector)
+
+    def inner_text(self, **kwargs):
+        return 'verification code' if SCENARIO == 'login-challenge' else ''
+
+    def wait_for(self, **kwargs):
+        pass
+
+    def fill(self, value, **kwargs):
+        assert SCENARIO == 'login-form-error' and value.startswith('synthetic')
+        raise RuntimeError(SECRET)
+
+    def click(self, **kwargs):
+        if self.selector == '#publish-btn':
+            self.page.submit()
+
+
+class Page:
+    close = forbidden
+
+    def __init__(self, context, entry):
+        self.context = context
+        self.id = entry['id']
+        self.location = entry['url']
+        self.keyboard = SimpleNamespace(press=lambda key: event('key', key))
+        self.submitted = False
+        self.probe = False
+
+    @property
+    def url(self):
+        if self.submitted and SCENARIO in ('mk-unknown', 'target-closed'):
+            raise RuntimeError('Target closed')
+        return self.location
+
+    def goto(self, url, **kwargs):
+        assert url.startswith(ORIGIN + '/'), url
+        event('goto', self.id, url)
+        if SCENARIO == 'login-goto-error':
+            raise RuntimeError('fixture navigation failure')
+        if SCENARIO == 'login-form-error':
+            url = 'https://accounts.kakao.com/login/'
+        self.probe = url == POST
+        self.location = url
+        return SimpleNamespace(status=200)
+
+    def submit(self):
+        self.submitted = True
+        self.location = ORIGIN + '/manage/posts/'
+        event('submit', self.id)
+
+    def title(self):
+        return "Fixture editor"
+
+    def on(self, *args):
+        pass
+
+    def remove_listener(self, *args):
+        pass
+
+    def add_script_tag(self, **kwargs):
+        pass
+
+    def locator(self, selector):
+        return Locator(self, selector)
+
+    def is_closed(self):
+        return False
+
+    def evaluate(self, script, *args):
+        if self.probe:
+            event('probe', self.id)
+            if SCENARIO == 'probe-error':
+                raise RuntimeError('fixture probe failure')
+            return {'gapPersists': False}
+        if 'ogCount:' in script and 'bodyLength:' in script:
+            return {'title': ''}
+        if "typeof insertContent === 'function'" in script:
+            if SCENARIO == 'exception':
+                raise RuntimeError('fixture editor failure')
+            if SCENARIO == 'editor-fail':
+                return False
+        if "querySelectorAll('[role=option]')" in script:
+            return 'ok: category'
+        if 'getContent().length' in script or 'editor-tistory' in script and script.startswith('document.'):
+            return 150
+        if 'getOGPlaceholder' in script:
+            return [ORIGIN + '/source'] if SCENARIO in ('probe', 'probe-error') else []
+        if script.startswith('(url) => prepareOGPlaceholder'):
+            return {'success': True}
+        if 'typeof prepareOGPlaceholder' in script:
+            return True
+        if 'getOGCardStatus' in script:
+            return {'found': True, 'ogCardCount': 1}
+        if 'cleanupOGResiduals' in script:
+            return {'ogCards': 1}
+        if 'targetSrc: src' in script:
+            return {'success': True, 'imageUrl': args[0]}
+        if '? \'yes\' : \'no\'' in script:
+            return 'yes'
+        if '? \'open\' : \'closed\'' in script:
+            return 'closed'
+        if 'dialogButtons,' in script:
+            return {'dialogButtons': [{'text': '공개 발행'}],
+                    'radios': [{'value': '20', 'checked': True}]}
+        if 'readyForNativeClick' in script:
+            return {'readyForNativeClick': True}
+        if 'strong a[href*=' in script:
+            if self.submitted or SCENARIO == 'duplicate':
+                return [{'href': POST, 'text': TITLE}]
+            return []
+        if "const links = document.querySelectorAll('a')" in script:
+            return POST
+        if 'b.click(); return;' in script and ('공개 발행' in script or '비공개 저장' in script):
+            self.submit()
+        if 'b.click(); return true;' in script and '공개 발행' in script:
+            event('resave', self.id)
+            self.location = ORIGIN + '/manage/posts/'
+        return True
+
+
+class Context:
+    close = forbidden
+
+    def __init__(self):
+        self.pages = [Page(self, entry) for entry in targets()]
+        self.counter = 0
+
+    def new_page(self):
+        self.counter += 1
+        entry = {'id': f'owned-{self.counter}', 'type': 'page', 'url': 'about:blank'}
+        save_targets(targets() + [entry])
+        event('create', entry['id'])
+        return Page(self, entry)
+
+    def new_cdp_session(self, page):
+        def send(command):
+            assert command == 'Target.getTargetInfo'
+            event('capture', page.id)
+            if SCENARIO == 'unknown-owner':
+                raise RuntimeError(SECRET)
+            return {'targetInfo': {'targetId': page.id, 'type': 'page'}}
+
+        return SimpleNamespace(send=send, detach=lambda: event('detach', page.id))
+
+
+class Playwright:
+    def __enter__(self):
+        self.chromium = SimpleNamespace(connect_over_cdp=self.connect)
+        return self
+
+    def __exit__(self, *args):
+        event('disconnect')
+
+    def connect(self, url, **kwargs):
+        assert url == f'http://127.0.0.1:{PORT}', url
+        return SimpleNamespace(contexts=[Context()], close=forbidden)
+
+
+def patch_mk_inputs():
+    from mk_article_image_publisher import MKArticleImages
+
+    def setup(self, *, enabled, evidence_dir, **kwargs):
+        assert enabled
+        self.enabled = self.ready = True
+        self.evidence = Path(evidence_dir)
+        self.evidence.mkdir(mode=0o700)
+        self.phase = 'draft'
+        self.post_url = self.post_id = None
+        self.submitted = False
+        self.banner_src = ORIGIN + '/fixture.jpg'
+
+    def snapshot(self, phase, html, *args):
+        assert phase == 'public' and '<article>' in html
+        raise RuntimeError('fixture public gate rejected')
+
+    # Exercise the real submission state, confirmation, failure and evidence writes.
+    MKArticleImages.__init__ = setup
+    MKArticleImages.check_binding = lambda self: None
+    MKArticleImages.upload_articles = lambda *args: None
+    MKArticleImages.upload_banner = lambda *args: None
+    MKArticleImages.editor_gate = lambda *args: None
+    MKArticleImages.snapshot_gate = snapshot
+
+
+def install():
+    socket.socket.connect = socket.socket.connect_ex = forbidden
+    urllib.request.urlopen = fetch
+    urllib.request.build_opener = lambda *handlers: TabList()
+    elapsed = [0.0]
+
+    def advance(seconds):
+        elapsed[0] += seconds
+
+    time.sleep = advance
+    time.monotonic = lambda: elapsed[0]
+    time.time = lambda: 1800000000 + elapsed[0]
+    playwright = ModuleType('playwright')
+    sync = ModuleType('playwright.sync_api')
+    sync.sync_playwright = Playwright
+    sync.TimeoutError = TimeoutError
+    sys.modules.update({'playwright': playwright, 'playwright.sync_api': sync})
+
+    run, output = subprocess.run, builtins.print
+
+    def run_fake_worker(command, *args, **kwargs):
+        assert Path(command[1]).name == WORKER, command
+        return run([command[0], __file__, *command[1:]], *args, **kwargs)
+
+    def record_output(*args, **kwargs):
+        output(*args, **kwargs)
+        if kwargs.get('file', sys.stdout) is sys.stdout and len(args) == 1:
+            line = args[0]
+            if isinstance(line, str) and line.startswith('{"success"'):
+                event('result', json.loads(line), kwargs.get('flush', False))
+            if isinstance(line, str) and ('이미 로그인됨' in line or line.startswith('❌')):
+                event('login_result', kwargs.get('flush', False))
+
+    subprocess.run = run_fake_worker
+    builtins.print = record_output
+
+
+if __name__ == '__main__':
+    install()
+    sys.argv.pop(0)
+    if sys.argv[0] == '-':
+        if SCENARIO.startswith('mk-') and len(sys.argv) == 23:
+            sys.path.insert(0, sys.argv[13])
+            patch_mk_inputs()
+        exec(compile(sys.stdin.read(), '<script heredoc>', 'exec'),
+             {'__name__': '__main__'})
+    else:
+        runpy.run_path(sys.argv[0], run_name='__main__')

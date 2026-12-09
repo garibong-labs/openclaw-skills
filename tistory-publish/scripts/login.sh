@@ -19,6 +19,7 @@ set -euo pipefail
 CDP_PORT="${TISTORY_CDP_PORT:-18800}"
 CRED_FILE="${TISTORY_CRED_FILE:-}"
 BLOG="${TISTORY_BLOG:-}"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 while [[ $# -gt 0 ]]; do
   case $1 in
@@ -41,9 +42,13 @@ if [[ ! -f "$CRED_FILE" ]]; then
   exit 1
 fi
 
-python3 - "$CDP_PORT" "$CRED_FILE" "$BLOG" << 'PYTHON_SCRIPT'
+python3 - "$CDP_PORT" "$CRED_FILE" "$BLOG" "$SCRIPT_DIR" << 'PYTHON_SCRIPT'
 import sys, json, time, re
+from contextlib import ExitStack
 from urllib.parse import urlsplit
+
+sys.path.insert(0, sys.argv[4])
+from cdp_owned_tab_cleanup import owned_page
 
 
 class LoginStopped(Exception):
@@ -182,10 +187,10 @@ if not kakao_id or not kakao_pw:
 
 from playwright.sync_api import sync_playwright
 
-with sync_playwright() as p:
+with sync_playwright() as p, ExitStack() as tabs:
     browser = p.chromium.connect_over_cdp(CDP_URL)
     ctx = browser.contexts[0] if browser.contexts else browser.new_context()
-    page = ctx.new_page()
+    page = tabs.enter_context(owned_page(ctx, CDP_PORT))
 
     print(f"[{time.strftime('%H:%M:%S')}] Tistory 로그인 확인: {TARGET_URL}")
     page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=20000)
@@ -194,17 +199,13 @@ with sync_playwright() as p:
     try:
         guard_human_challenge(page)
     except LoginStopped as exc:
-        print(f"❌ {exc}")
+        print(f"❌ {exc}", flush=True)
         sys.exit(1)
     except Exception:
-        print('❌ 로그인 화면을 확인하지 못했습니다. 브라우저에서 직접 확인 후 다시 실행하세요.')
+        print('❌ 로그인 화면을 확인하지 못했습니다. 브라우저에서 직접 확인 후 다시 실행하세요.', flush=True)
         sys.exit(1)
     if not any(x in page.url for x in login_domains):
-        print(f"✅ 이미 로그인됨 ({page.url})")
-        try:
-            page.close()
-        except Exception:
-            pass
+        print(f"✅ 이미 로그인됨 ({page.url})", flush=True)
         sys.exit(0)
 
     try:
@@ -220,15 +221,14 @@ with sync_playwright() as p:
         page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=20000)
         guard_human_challenge(page)
     except LoginStopped as exc:
-        print(f"❌ {exc}")
+        print(f"❌ {exc}", flush=True)
         sys.exit(1)
     except Exception:
         # Playwright 예외에는 입력값/DOM이 포함될 수 있으므로 원문 출력 금지.
-        print('❌ 로그인 자동화를 완료하지 못했습니다. 브라우저에서 로그인 상태를 확인 후 다시 실행하세요.')
+        print('❌ 로그인 자동화를 완료하지 못했습니다. 브라우저에서 로그인 상태를 확인 후 다시 실행하세요.', flush=True)
         sys.exit(1)
     if any(x in page.url for x in login_domains):
-        print('❌ 로그인 후에도 로그인 페이지 유지됨. 브라우저에서 직접 확인하세요.')
+        print('❌ 로그인 후에도 로그인 페이지 유지됨. 브라우저에서 직접 확인하세요.', flush=True)
         sys.exit(1)
-    print(f"✅ 로그인 성공 → {page.url}")
-    page.close()
+    print(f"✅ 로그인 성공 → {page.url}", flush=True)
 PYTHON_SCRIPT
