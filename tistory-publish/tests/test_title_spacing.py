@@ -1,4 +1,5 @@
 import ast
+from contextlib import nullcontext
 import html
 import importlib.util
 import io
@@ -167,13 +168,14 @@ class DuplicateGuardTests(unittest.TestCase):
                  'assert_no_duplicate_title_before_publish', 'find_latest_post'}
         self.ns = {'re': re, 'htmlmod': html,
                    'BLOG': 'example.test', 'TEMPLATE': '', 'POSTS_URL': 'https://example.test/manage/posts/',
+                   'CDP_PORT': '43210', 'owned_page': Mock(),
                    'log': Mock(), 'fail': Mock(side_effect=RuntimeError('duplicate blocked'))}
         tree = embedded_tree()
         import_spacing_helper(tree, self.ns)
         execute_nodes([n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names], self.ns)
         self.page = Mock()
         self.context = Mock()
-        self.context.new_page.return_value = self.page
+        self.ns['owned_page'].return_value = nullcontext(self.page)
 
     def test_historical_entities_quotes_and_whitespace_still_compare(self):
         same = self.ns['same_title']
@@ -200,7 +202,7 @@ class DuplicateGuardTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, 'duplicate blocked'):
                         self.ns['assert_no_duplicate_title_before_publish'](self.context, '수사 요청 · 시대인재')
                 if source == 'manage':
-                    self.page.close.assert_called_once()
+                    self.ns['owned_page'].assert_called_once_with(self.context, '43210')
         self.ns['time'] = SimpleNamespace(time=lambda: 0)
         confirmed = self.ns['find_latest_post'](self.page, '수사 요청 · 시대인재')
         self.assertEqual(confirmed['id'], '123')

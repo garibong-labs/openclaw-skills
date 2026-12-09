@@ -124,7 +124,7 @@ MK editor snapshot은 빈 문단 정규화 → OG thumbnail 증거 보존 → `s
 
 MK 이미지 모드의 대표이미지는 별도 배너 업로드에서 실제 관찰한 **전체 src**로만 선택합니다. `TISTORY_SKIP_REPRESENT_IMAGE=1|true|yes`는 허용하지 않으며, src 누락·정확한 대상 미발견/중복·버튼 미발견·선택 helper 실패·반환 대상 불일치이면 제출 전에 중단합니다. 파일명/부분 일치/임의 첫 이미지로 대체하지 않습니다. helper 성공과 버튼 클릭은 실제 Tistory의 저장된 대표이미지 상태를 입증하지 않습니다.
 
-Draft/editor 실패는 발행하지 않습니다. 공개 gate 실패는 **이미 발행된 글의 `postUrl`/`postId`, `submitted:true`, `automaticRetryAllowed:false`, `success:false`**를 마지막 JSON 및 `state.json`에 남기고 non-zero로 끝납니다. gate 결과와 snapshot/부분 receipt를 보존하며 실행 탭을 닫지 않습니다. MK 이미지 모드에서는 기존 Step10 자동 편집 재저장을 실행하지 않고, 실패를 경고·성공으로 낮추거나 자동 재발행하지 않습니다. 제출 후 URL 확인 자체가 실패하면 `submission-started` 증거를 기준으로 수동 확인해야 합니다. 같은 증거 디렉터리로 재실행할 수 없고, 새 디렉터리로 우회 재시도하기 전에 기존 글을 반드시 대조해야 합니다. 기존 중복 제목/날짜 preflight·잠금·로그인 및 성공 후 실행 소유 탭 정리 조건은 유지합니다.
+Draft/editor 실패는 발행하지 않습니다. 공개 gate 실패는 **이미 발행된 글의 `postUrl`/`postId`, `submitted:true`, `automaticRetryAllowed:false`, `success:false`**를 마지막 JSON 및 `state.json`에 남기고 non-zero로 끝납니다. gate 결과와 snapshot/부분 receipt 등 해당 실패의 증거를 기록한 뒤 실행 소유 탭을 정리합니다. MK 이미지 모드에서는 기존 Step10 자동 편집 재저장을 실행하지 않고, 실패를 경고·성공으로 낮추거나 자동 재발행하지 않습니다. 제출 후 URL 확인 자체가 실패하면 `submission-started` 증거를 기준으로 수동 확인해야 합니다. 같은 증거 디렉터리로 재실행할 수 없고, 새 디렉터리로 우회 재시도하기 전에 기존 글을 반드시 대조해야 합니다. 기존 중복 제목/날짜 preflight·잠금·로그인 동작은 유지합니다.
 
 실패 JSON과 `state.json`에는 공통 phase 오류 코드 외에 실제 호출자 코드/원인을 credential 마스킹·최대 500자(절단 표시 별도)의 `detail`로 동일 보존합니다. Step6 대표이미지는 `representative`, Step7 태그는 `tags`, 이후 편집기 동기화·중복 검사·발행 다이얼로그는 `publish` phase입니다. snapshot 검증 진입 시에는 입력 오류도 `editor`/`public`에 귀속하며, editor gate 성공 후 다이얼로그 준비는 다시 `publish`로 기록합니다. 공개 fetch의 timeout·용량 초과·decode 오류와 validator 거절도 원인을 전달합니다. URL/ID 확보 자체는 실패 phase를 `public`으로 바꾸지 않습니다. 실제 공개 검증 진입 전 오류는 원래 phase와 발행 identity를 함께 보존합니다. 생성자에서 거절된 옵션·marker·입력 누락 및 draft validator 오류는 CDP 진입 전에 구분 가능한 진단으로 보고합니다. validator stdout/stderr는 각각 최대 600자(절단 표시 별도), 생성자 오류는 최대 1800자로 제한하고 credential 환경값/명시적 credential 할당을 마스킹합니다. draft 거절은 증거 디렉터리를 예약하지 않습니다.
 
@@ -236,7 +236,7 @@ Daum Trends처럼 이미지 3장이 글의 핵심 산출물인 파이프라인�
 12. 중복 제목 preflight(RSS/관리글)
 13. 공개/비공개 발행
 14. 최신 글 확인 및 공개 페이지 검증
-15. JSON 결과 출력 후 `mk-review`/`daum-trends`의 실행 소유 탭만 제한 시간 내 정리
+15. 결과와 해당 실행의 증거 기록 후 실행 소유 에디터 탭 정리
 
 성공 시 마지막 줄에 JSON을 출력합니다.
 
@@ -246,9 +246,9 @@ Daum Trends처럼 이미지 3장이 글의 핵심 산출물인 파이프라인�
 
 실패 시 `success:false` JSON을 출력하고 non-zero로 종료합니다.
 
-`mk-review`는 발행 후 글 ID·URL 확인과 적용되는 모든 사후 검증을 마치고 경고·불확실성이 없을 때만, 새로 만든 실행 전용 page의 캡처된 CDP target을 닫습니다. 발행 실패·확인 불가, 사후 편집/재저장·gap 검증 불확실성, 비공개 최신 글 조회의 대체 선택 등에서는 실행 탭을 보존합니다. `daum-trends`의 기존 성공 경로 정리 조건(기존 경고 허용 포함)은 유지하며, `simple-post` 등 다른 템플릿은 정리하지 않습니다.
+`login.sh`, `publish-post.sh`, 레거시 `publish.sh`는 현재 실행에서 직접 연 탭의 CDP target ID를 생성 직후 기록합니다. 정상 종료, `SystemExit`, 예외에서 필요한 작업과 증거 기록을 마친 뒤 해당 탭의 종료를 시도합니다. 현재 발행기의 관리 목록·gap 검사 탭은 각각 조회가 끝날 때 정리합니다. 레거시가 재사용한 탭과 기존 사용자 탭, 공유 브라우저와 context는 열어 둡니다.
 
-정리는 `cdp_owned_tab_cleanup.py`의 독립 프로세스에서 **전체 5초 제한**으로 수행합니다. 캡처된 ID가 target 목록의 유일한 page인지 확인하고 정확히 그 ID에만 종료를 요청한 뒤, 유효한 목록에서 실제로 사라졌을 때만 종료 확인 로그를 남깁니다. ID 누락·종류 불일치·목록 오류·종료 응답만 수신·시간 초과는 종료 확인으로 처리하지 않습니다. URL/제목으로 다른 탭을 선택하거나 기존 사용자 탭·브라우저·context를 닫지 않습니다. 정리 실패는 stderr에 미확인으로 기록하며, 이미 검증된 발행의 성공 JSON·종료 코드를 바꾸거나 재발행하지 않습니다.
+정리 worker는 탭당 **최대 5초** 동안 캡처한 ID가 목록의 유일한 page인지 확인하고 해당 ID에만 1회 종료를 요청합니다. 이후 유효한 CDP 목록에서 소멸을 확인하면 종료를 기록합니다. ID 누락·종류 불일치·목록 오류·종료 응답만 수신·시간 초과는 고정된 `Run tab cleanup: closure unconfirmed` 메시지로 기록합니다. 탭 선택은 캡처한 ID에만 의존하며 정리 결과는 발행 JSON, 종료 코드, 재시도 판단에 영향을 주지 않습니다. 강제 종료로 Python 정리 코드가 실행되지 않거나 CDP 전송이 끊기면 탭이 남을 수 있습니다.
 
 ## 본문 HTML 작성 규칙
 

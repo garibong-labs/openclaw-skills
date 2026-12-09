@@ -198,6 +198,7 @@ set +e
 PYTHON_RESULT=$(TISTORY_LOGIN_SCRIPT="$TISTORY_LOGIN_SCRIPT" python3 - "$CDP_PORT" "$BLOG" "$TITLE" "$BODY_FILE" "$CATEGORY" "$TAGS" "$BANNER" "$HELPER" "$PRIVATE" "$REQUIRE_PUBLIC_IMAGE_FIGURES" "$TEMPLATE" "$BANNER_ALT" "$SCRIPT_DIR" "$CDP_CONNECT_TIMEOUT_MS" "$MK_ARTICLE_IMAGES" "$IMAGE_INPUT" "$IMAGE_RUN_DIR" "$IMAGE_VALIDATOR" "$IMAGE_VALIDATOR_PYTHON" "$SOURCE_EVIDENCE_FILE" "$IMAGE_EVIDENCE_DIR" "$IMAGE_CONTENT_SELECTOR" 2> >(tee "$TMP_STDERR" >&2) << 'PYTHON_SCRIPT'
 import sys, json, time, os, re, subprocess, urllib.request, urllib.error, ipaddress
 import html as htmlmod
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit, urlunsplit
 
@@ -220,7 +221,7 @@ BANNER_ALT = sys.argv[12] if len(sys.argv) > 12 else ""
 
 sys.path.insert(0, sys.argv[13])
 from cdp_preflight import connect_preflight
-from cdp_owned_tab_cleanup import cleanup_owned_target
+from cdp_owned_tab_cleanup import CLOSURE_CONFIRMED, CLOSURE_UNCONFIRMED, owned_page
 from title_spacing import normalize_title_spacing
 CDP_CONNECT_TIMEOUT_MS = int(sys.argv[14])
 NEWPOST_URL = f"https://{BLOG}/manage/newpost/?type=post" if BLOG else "https://www.tistory.com/manage/newpost/?type=post"
@@ -261,9 +262,9 @@ def log(msg): print(f"[{time.strftime('%H:%M:%S')}] {msg}", file=sys.stderr)
 def fail(msg):
     if globals().get('mk_images') and mk_images.enabled:
         result = mk_failure_result(msg)
-        print(json.dumps(result))
+        print(json.dumps(result), flush=True)
         sys.exit(1)
-    print(json.dumps({"success": False, "error": msg}))
+    print(json.dumps({"success": False, "error": msg}), flush=True)
     sys.exit(1)
 
 def mk_failure_result(error):
@@ -279,56 +280,6 @@ def mk_failure_result(error):
         finally:
             mk_images.phase = failed_phase
     return mk_images.failure(error)
-
-def log_best_effort(message):
-    try:
-        log(message)
-    except BaseException:
-        pass
-
-def capture_page_target_id(page):
-    """Return the exact CDP target created for this run page, or leave it open."""
-    session = None
-    try:
-        session = page.context.new_cdp_session(page)
-        info = session.send('Target.getTargetInfo')
-        target_id = (info.get('targetInfo') or {}).get('targetId')
-        if isinstance(target_id, str) and target_id and (info.get('targetInfo') or {}).get('type') == 'page':
-            return target_id
-        log_best_effort('  ⚠️ Run tab cleanup skipped: created page target id unavailable')
-    except Exception:
-        log_best_effort('  ⚠️ Run tab cleanup skipped: cannot identify created page')
-    finally:
-        if session is not None:
-            try:
-                session.detach()
-            except Exception:
-                pass
-    return None
-
-def close_verified_run_target(template, target_id, result, post_publish_uncertain=False):
-    """Only the captured run page, after all applicable verification has returned."""
-    if template not in ('daum-trends', 'mk-review') or not target_id or not result.get('success'):
-        return False
-    # Daum retains its existing success eligibility. MK keeps uncertain runs open,
-    # including soft post-publish failures and missing publication identity.
-    if template == 'mk-review' and (
-        not result.get('postUrl') or not result.get('postId')
-        or result.get('warning') or post_publish_uncertain
-    ):
-        log_best_effort('  ⚠️ Run tab cleanup skipped: publication verification uncertain')
-        return False
-    try:
-        status = cleanup_owned_target(CDP_PORT, target_id)
-        if status != 'closed':
-            log_best_effort('  ⚠️ Run tab cleanup: closure unconfirmed; no publication retry')
-            return False
-    except BaseException:
-        # Publication is already verified; cleanup must never turn it into a retry.
-        log_best_effort('  ⚠️ Run tab cleanup: closure unconfirmed; no publication retry')
-        return False
-    log_best_effort('  - Run tab cleanup: confirmed this run target disappeared')
-    return True
 
 OG_GATE_ENABLED = os.environ.get('TISTORY_OG_MATCH_GATE', '1').lower() not in ('0', 'false', 'no')
 OG_VALIDATOR = os.environ.get('TISTORY_OG_VALIDATOR', '').strip()
@@ -1061,8 +1012,14 @@ def run_login_recovery():
             capture_output=True,
             timeout=180,
         )
+        stderr_detail = []
+        for message in proc.stderr.splitlines():
+            if message in (CLOSURE_CONFIRMED, CLOSURE_UNCONFIRMED):
+                print(message, file=sys.stderr)
+            else:
+                stderr_detail.append(message)
         ok = proc.returncode == 0
-        detail = (proc.stdout or proc.stderr or '').strip()[:800]
+        detail = (proc.stdout or '\n'.join(stderr_detail)).strip()[:800]
         return ok, detail
     except Exception as e:
         return False, str(e)
@@ -1714,8 +1671,7 @@ def find_public_post_by_rss(title_hint, timeout_s=30, match_date_prefix=False):
 def find_manage_post_by_title(context, title_hint, match_date_prefix=False):
     if not BLOG:
         return None
-    manage_page = context.new_page()
-    try:
+    with owned_page(context, CDP_PORT) as manage_page:
         manage_page.goto(POSTS_URL, wait_until="domcontentloaded", timeout=30000)
         time.sleep(1)
         posts = list_recent_posts(manage_page, navigate=False)
@@ -1730,11 +1686,6 @@ def find_manage_post_by_title(context, title_hint, match_date_prefix=False):
                     'text': post.get('text', ''),
                     'source': 'manage-posts',
                 }
-    finally:
-        try:
-            manage_page.close()
-        except Exception:
-            pass
     return None
 
 def assert_no_duplicate_title_before_publish(context, title_hint):
@@ -1785,11 +1736,7 @@ def confirm_public_publish(page, title_hint, before_posts=None, timeout_s=30):
         time.sleep(1)
     return None
 
-def republish_current_editor(page, private, save_confirmation=None):
-    # Optional cleanup evidence only; retain all legacy return/warning semantics.
-    if save_confirmation is not None:
-        save_confirmation['confirmed'] = False
-    dialog_confirmed = False
+def republish_current_editor(page, private):
     ensure_tinymce_ready(page, timeout_s=10, step_name='republish', allow_textarea_fallback=True, min_textarea_len=100)
     page.evaluate("typeof cleanupOGResiduals === 'function' ? cleanupOGResiduals() : null")
     page.evaluate("typeof tinymce !== 'undefined' && tinymce.activeEditor ? (tinymce.activeEditor.save(), 'ok') : 'no-tinymce'")
@@ -1801,22 +1748,20 @@ def republish_current_editor(page, private, save_confirmation=None):
             dlg = page.evaluate("document.querySelector('[role=dialog]') ? 'yes' : 'no'")
         except Exception:
             dlg = 'yes'
-            dialog_confirmed = False
             break
         if dlg == 'yes':
-            dialog_confirmed = True
             break
         time.sleep(1)
 
     if private:
         try:
-            radio_selected = page.evaluate("""(() => {
+            page.evaluate("""(() => {
                 const r = document.querySelector('input[type=radio][value="0"]');
                 if (r) { r.click(); r.checked = true; r.dispatchEvent(new Event('change', {bubbles:true})); return r.checked === true; }
                 return false;
             })()""")
             time.sleep(0.5)
-            save_clicked = page.evaluate("""(() => {
+            page.evaluate("""(() => {
                 const btns = document.querySelectorAll('button');
                 for (const b of btns) { if (b.textContent.includes('비공개 저장')) { b.click(); return true; } }
                 return false;
@@ -1828,10 +1773,6 @@ def republish_current_editor(page, private, save_confirmation=None):
             try:
                 current_url = page.url
                 if "/manage/posts" in current_url:
-                    if save_confirmation is not None:
-                        save_confirmation['confirmed'] = (
-                            dialog_confirmed and radio_selected is True and save_clicked is True
-                            and urlsplit(current_url).path.rstrip('/') == '/manage/posts')
                     return True
                 dlg_gone = page.evaluate("document.querySelector('[role=dialog]') ? 'open' : 'closed'")
                 if dlg_gone == 'closed':
@@ -1842,13 +1783,13 @@ def republish_current_editor(page, private, save_confirmation=None):
         return False
     else:
         try:
-            radio_selected = page.evaluate("""(() => {
+            page.evaluate("""(() => {
                 const r = document.querySelector('input[type=radio][value="20"]');
                 if (r) { r.click(); r.checked = true; r.dispatchEvent(new Event('change', {bubbles:true})); return r.checked === true; }
                 return false;
             })()""")
             time.sleep(0.5)
-            save_clicked = page.evaluate("""(() => {
+            page.evaluate("""(() => {
                 const btns = document.querySelectorAll('button');
                 for (const b of btns) { if (b.textContent.includes('공개 발행')) { b.click(); return true; } }
                 return false;
@@ -1860,10 +1801,6 @@ def republish_current_editor(page, private, save_confirmation=None):
             try:
                 current_url = page.url
                 if "/manage/posts" in current_url:
-                    if save_confirmation is not None:
-                        save_confirmation['confirmed'] = (
-                            dialog_confirmed and radio_selected is True and save_clicked is True
-                            and urlsplit(current_url).path.rstrip('/') == '/manage/posts')
                     return True
             except Exception:
                 return True
@@ -1871,8 +1808,7 @@ def republish_current_editor(page, private, save_confirmation=None):
         return True
 
 def inspect_gap(page, post_url):
-    probe = page.context.new_page()
-    try:
+    with owned_page(page.context, CDP_PORT) as probe:
         probe.goto(post_url, wait_until="domcontentloaded", timeout=30000)
         time.sleep(2)
         return probe.evaluate("""() => {
@@ -1885,11 +1821,6 @@ def inspect_gap(page, post_url):
                 gapPersists: !!(next && next.tagName === 'P' && ((next.innerHTML || '').trim() === '&nbsp;' || (next.textContent || '').replace(/[\u00a0\u200b\s]/g, '') === ''))
             };
         }""")
-    finally:
-        try:
-            probe.close()
-        except Exception:
-            pass
 
 from playwright.sync_api import sync_playwright, TimeoutError as PwTimeout
 import fcntl, atexit
@@ -1959,20 +1890,31 @@ def _is_target_closed(exc):
             or 'Target page, context or browser has been closed' in msg
             or 'Target closed' in msg)
 
-_orig_excepthook = sys.excepthook
-def _classify_excepthook(etype, evalue, etb):
-    publish_lock.release()
+def report_publish_exception(error):
     if globals().get('mk_images') and mk_images.enabled:
-        print(json.dumps(mk_failure_result(evalue)))
-        sys.exit(1)
-    if _is_target_closed(evalue):
+        fail(error)
+    if _is_target_closed(error):
         print(json.dumps({
             "success": False,
             "error": "publish/target-closed",
-            "detail": str(evalue),
+            "detail": str(error),
             "hint": "Concurrent publish job may have closed the page, or the browser was shut down externally.",
-        }))
+        }), flush=True)
         sys.exit(1)
+
+@contextmanager
+def report_failure_before_cleanup():
+    try:
+        yield
+    except (Exception, KeyboardInterrupt) as error:
+        # Explicit fail() calls already write evidence before raising SystemExit.
+        report_publish_exception(error)
+        raise
+
+_orig_excepthook = sys.excepthook
+def _classify_excepthook(etype, evalue, etb):
+    publish_lock.release()
+    report_publish_exception(evalue)
     _orig_excepthook(etype, evalue, etb)
 sys.excepthook = _classify_excepthook
 
@@ -2025,7 +1967,7 @@ publish_lock.acquire()
 if mk_images.enabled:
     mk_images.check_binding()
 
-with sync_playwright() as p:
+with sync_playwright() as p, ExitStack() as tabs, report_failure_before_cleanup():
     log('Preflight: Playwright CDP attach')
     try:
         browser = connect_preflight(p.chromium, int(CDP_PORT), CDP_CONNECT_TIMEOUT_MS, log,
@@ -2036,8 +1978,8 @@ with sync_playwright() as p:
     # 기존 탭을 닫거나 재사용하지 않고, 성공한 연결에서 실행 전용 탭을 만든다.
     log("Step 1: 새 글 페이지 열기")
     ctx0 = browser.contexts[0] if browser.contexts else browser.new_context()
-    page = ctx0.new_page()
-    run_page_target_id = capture_page_target_id(page)
+    # Register failure evidence above the page cleanup in the exit order.
+    page = tabs.enter_context(owned_page(ctx0, CDP_PORT))
     page.on('dialog', handle_dialog)
     log(f"  - target newpost url: {NEWPOST_URL}")
     try:
@@ -2464,7 +2406,6 @@ with sync_playwright() as p:
     # 이후 publish 중 새로 발생한 alert/confirm은 handle_dialog가 다시 기록한다.
     last_dialog_message = None
     warning = None
-    post_publish_uncertain = False
     post_info = None
     gap_check = None
     # 발행 직전 OG 뒤 빈 문단 정리 1회 더 수행 (티스토리 직렬화 과정에서 재삽입되는 케이스 대응)
@@ -2714,7 +2655,6 @@ with sync_playwright() as p:
                         target = post
                         break
                 if not target and posts:
-                    post_publish_uncertain = True
                     target = posts[0]
                 if target:
                     m = re.search(r'/([0-9]+)$', target.get('href', ''))
@@ -2724,7 +2664,6 @@ with sync_playwright() as p:
                         'text': target.get('text', ''),
                     }
             except Exception as e:
-                post_publish_uncertain = True
                 log(f"  ⚠️ private latest-post lookup failed: {e}")
         if not post_info:
             post_info = find_latest_post(page, final_title, before_posts=before_posts, timeout_s=60)
@@ -2754,26 +2693,17 @@ with sync_playwright() as p:
             second_cleanup = page.evaluate("typeof cleanupOGResiduals === 'function' ? cleanupOGResiduals() : null")
             log(f"  - post-publish cleanup result: {second_cleanup}")
             try:
-                if TEMPLATE == 'mk-review':
-                    save_confirmation = {}
-                    saved = republish_current_editor(page, PRIVATE, save_confirmation=save_confirmation)
-                    if save_confirmation.get('confirmed') is not True:
-                        post_publish_uncertain = True
-                else:
-                    saved = republish_current_editor(page, PRIVATE)
+                saved = republish_current_editor(page, PRIVATE)
                 log(f"  - post-publish resave: {saved}")
                 if not saved:
                     warning = "post_publish_resave_failed"
             except Exception as e:
                 log(f"  ⚠️ post-publish resave raced with navigation: {e}")
                 saved = False
-                post_publish_uncertain = True
 
         gap_url = post_info.get('publicUrl') or post_info['url']
         gap_check = inspect_gap(page, gap_url)
         log(f"  - gap check: {gap_check}")
-        if not isinstance(gap_check, dict) or gap_check.get('gapPersists') is not False:
-            post_publish_uncertain = True
         if gap_check and gap_check.get('gapPersists'):
             warning = "og_gap_persisted"
 
@@ -2866,14 +2796,12 @@ with sync_playwright() as p:
     if HARD_FAIL:
         result["success"] = False
         result["error"] = HARD_FAIL
-        print(json.dumps(result))
+        print(json.dumps(result), flush=True)
         fail(HARD_FAIL)
-    print(json.dumps(result))
+    print(json.dumps(result), flush=True)
     if result.get("postUrl"):
         print(f"TISTORY_POST_URL={result['postUrl']}", file=sys.stderr)
-    close_verified_run_target(TEMPLATE, run_page_target_id, result, post_publish_uncertain)
-    browser.close()
-    publish_lock.release()
+publish_lock.release()
 
 PYTHON_SCRIPT
 )

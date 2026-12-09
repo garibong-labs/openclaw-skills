@@ -119,7 +119,7 @@ MK 대표이미지는 별도 배너 업로드에서 실제 관찰한 전체 src�
 
 이 이미지 모드의 배너 alt에서만 ASCII 큰따옴표를 전각 큰따옴표(`＂`)로 바꿔 공개 저장 시 이중 escape를 피합니다. 글 제목과 legacy 모드는 바뀌지 않습니다. 공개 배너 검증은 Stage2의 공개 본문 범위에서만 수행하며, 네이티브 `imageblock` 배너도 정확한 업로드 출처·alt·가시성 및 첨부 구조를 확인해야 합니다.
 
-Draft/editor 실패는 발행 전 중단하고 public 실패는 `success:false`, non-zero와 `postUrl`/`postId`, `automaticRetryAllowed:false`를 보존합니다. 새 private 증거 디렉터리(0700, 파일 0600)에 receipt·snapshot·gate 결과·제출 상태를 남기고 실패한 실행 탭을 보존합니다. MK 이미지 모드의 자동 사후 재저장/재발행은 없습니다. 제출 뒤 URL 미확인은 기존 글부터 수동 확인합니다. 증거 디렉터리를 재사용하거나 새 디렉터리로 자동 우회 재시도하지 않습니다.
+Draft/editor 실패는 발행 전 중단하고 public 실패는 `success:false`, non-zero와 `postUrl`/`postId`, `automaticRetryAllowed:false`를 보존합니다. 새 private 증거 디렉터리(0700, 파일 0600)에 receipt·snapshot·gate 결과·제출 상태를 남긴 뒤 실행 소유 탭을 정리합니다. MK 이미지 모드의 자동 사후 재저장/재발행은 없습니다. 제출 뒤 URL 미확인은 기존 글부터 수동 확인합니다. 증거 디렉터리를 재사용하거나 새 디렉터리로 자동 우회 재시도하지 않습니다.
 
 발행 URL/ID를 확보해도 실제 공개 검증 전 실패의 phase는 바꾸지 않습니다. Step6는 `representative` phase이며 실패 JSON과 state의 `detail`에는 호출자 코드/원인을 credential 마스킹·500자 제한(절단 표시 별도)으로 동일 보존합니다. draft 사전검사 오류도 제한된 원인/validator stdout·stderr를 보고하며 증거 디렉터리를 만들지 않습니다. 기사 파일은 Stage1/2와 같은 JPEG 계약(확장자·바이트 서명 확인)만 허용합니다. 첨부는 250ms 숫자 polling으로 최대 30초 대기합니다. 임시/최종 노드의 겹침은 관찰 시작부터 최대 1000ms pending이고 유일한 노드가 된 뒤 새 500ms 안정화가 필요합니다(같은 src의 교체도 초기화). 지속된 복수 첨부·body 교체·기존 이미지 변조/src 재사용은 영구 실패입니다. 오류 정리는 해당 observer만 해제하고 실패 작업을 유지하여 재전달/다른 첨부 신뢰를 허용하지 않습니다.
 
@@ -169,8 +169,8 @@ bash scripts/login.sh \
 8. 대표이미지 설정 (MK 이미지 opt-in은 관찰한 별도 배너 src 필수, `daum-trends`는 첫 non-comic 본문 첨부를 결정적으로 선택 — 대상 미발견 시 발행 중단, 그 외는 첫 이미지)
 9. 태그 등록
 10. 발행 (공개/비공개)
-11. `mk-review`/`daum-trends`는 발행 및 적용되는 post-publish 검증 후 해당 실행이 만든 정확한 page target만 정리. `mk-review`는 글 ID·URL 확인 및 경고·불확실성 없는 검증 완료가 필수이며, 실패·미확인·사후 재저장/검증 불확실성에서는 실행 탭 보존. Daum의 기존 성공 경로 조건(경고 허용 포함)과 다른 템플릿의 비정리 동작은 유지
-12. 정리는 `cdp_owned_tab_cleanup.py` 독립 프로세스 전체 최대 5초. 캡처한 ID의 유일한 page 일치를 확인하고 1회 닫기 요청 후 유효한 target 목록에서 실제 소멸을 확인해야만 종료 로그 기록. ID 누락·종류 불일치·응답만 수신·시간 초과는 종료 미확인으로 기록하며, 성공 JSON·종료 코드 변경이나 재발행 없음. URL/제목 기반 선택·기존 사용자 탭/브라우저/context 종료 없음
+11. 현재 발행기와 레거시 발행기, 로그인은 직접 연 탭의 CDP target ID를 생성 직후 캡처. 정상 종료·`SystemExit`·예외에서 필요한 작업과 증거 기록을 마치고 정리. 관리 목록·gap 검사 탭은 각각 조회가 끝나면 정리하고, 재사용 탭과 공유 브라우저/context는 유지
+12. `cdp_owned_tab_cleanup.py` worker는 탭당 최대 5초. 캡처한 ID의 유일한 page 일치 확인 후 1회 닫기를 요청하고, 유효한 target 목록에서 소멸을 확인하면 종료 로그 기록. 검증 불가는 고정된 `Run tab cleanup: closure unconfirmed`로 기록하며 발행 결과·종료 코드·재시도 판단은 유지. 강제 종료나 CDP 전송 장애로 탭이 남을 수 있음
 
 ## 본문 HTML 작성 규칙
 
@@ -258,4 +258,4 @@ templates/my-template/
 
 attach 실패 로그에는 적용한 `timeout_ms`, 호출 소요 시간, `timeout`(Playwright `TimeoutError`) 또는 `other`를 기록합니다. `/json/list` 조회 실패 로그에는 조회 소요 시간과 고정 사유를 기록하고 개별 target 진단을 건너뜁니다.
 
-진단 로그는 단계·시간·제한된 id/type·상태·고정 사유만 기록하고 URL 전체(origin/path 포함), 제목, 원시 예외 등은 생략합니다. 기존 탭 자동 종료·reload·브라우저 재시작은 하지 않습니다. 기존 URL 기반 newpost 정리는 제거했고, 발행 잠금과 기존 게이트·실행 소유 target의 성공 후 정리는 유지합니다. 레거시 발행/로그인 경로는 변경하지 않습니다. 과거 장애 target은 확인되지 않았으며 진단 타임아웃으로 원인 탭을 확정하지 않습니다. 상세 제한은 README의 CDP 연결 preflight 절을 따릅니다.
+진단 로그는 단계·시간·제한된 id/type·상태·고정 사유만 기록하고 URL 전체(origin/path 포함), 제목, 원시 예외 등은 생략합니다. 기존 탭 자동 종료·reload·브라우저 재시작은 하지 않습니다. 발행 잠금은 실행 소유 에디터 탭의 정리 시도까지 유지합니다. 과거 장애 target은 확인되지 않았으며 진단 타임아웃으로 원인 탭을 확정하지 않습니다. 상세 제한은 README의 CDP 연결 preflight 절을 따릅니다.

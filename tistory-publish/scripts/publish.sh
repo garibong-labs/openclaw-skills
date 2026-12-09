@@ -176,8 +176,12 @@ fi
 # ── 메인: Python Playwright CDP ──
 log "Launching Playwright CDP publish (port=$CDP_PORT)"
 
-python3 - "$CDP_PORT" "$BLOG" "$TITLE" "$BODY_FILE" "$CATEGORY" "$TAGS" "$BANNER" "$HELPER" "$PRIVATE" "$BANNER_ALT" << 'PYTHON_SCRIPT'
+python3 - "$CDP_PORT" "$BLOG" "$TITLE" "$BODY_FILE" "$CATEGORY" "$TAGS" "$BANNER" "$HELPER" "$PRIVATE" "$BANNER_ALT" "$SCRIPT_DIR" << 'PYTHON_SCRIPT'
 import sys, json, time, os, re
+from contextlib import ExitStack
+
+sys.path.insert(0, sys.argv[11])
+from cdp_owned_tab_cleanup import owned_page
 
 CDP_PORT   = sys.argv[1]
 BLOG       = sys.argv[2]
@@ -195,14 +199,14 @@ NEWPOST_URL = f"https://{BLOG}/manage/newpost/?type=post" if BLOG else "https://
 
 def log(msg): print(f"[{time.strftime('%H:%M:%S')}] {msg}", file=sys.stderr)
 def fail(msg):
-    print(json.dumps({"success": False, "error": msg}))
+    print(json.dumps({"success": False, "error": msg}), flush=True)
     sys.exit(1)
 
 from playwright.sync_api import sync_playwright, TimeoutError as PwTimeout
 
 start = time.time()
 
-with sync_playwright() as p:
+with sync_playwright() as p, ExitStack() as tabs:
     browser = p.chromium.connect_over_cdp(CDP_URL)
 
     # ── Step 1: 새 글 페이지 열기 ──
@@ -216,7 +220,7 @@ with sync_playwright() as p:
                 break
     if not page:
         ctx0 = browser.contexts[0] if browser.contexts else browser.new_context()
-        page = ctx0.new_page()
+        page = tabs.enter_context(owned_page(ctx0, CDP_PORT))
 
     page.goto(NEWPOST_URL, wait_until="domcontentloaded", timeout=30000)
 
@@ -472,8 +476,7 @@ with sync_playwright() as p:
     result = {"success": True, "url": final_url, "elapsed_ms": elapsed, "private": PRIVATE}
     if warning:
         result["warning"] = warning
-    print(json.dumps(result))
-    browser.close()
+    print(json.dumps(result), flush=True)
 
 PYTHON_SCRIPT
 

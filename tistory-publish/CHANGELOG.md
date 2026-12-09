@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **실행에서 직접 연 CDP 탭을 작업 종료 시 정리**
+  - 로그인·현재 발행기·레거시 발행기가 생성한 탭을 생성 직후의 CDP ID로 추적한다. 관리 목록·gap 검사 탭은 각 조회가 끝날 때 정리하고, 에디터 탭은 발행 결과와 필요한 증거를 기록한 뒤 정리한다. 정상 종료·`SystemExit`·예외를 처리하며, 기존 탭과 재사용 탭 및 공유 세션은 유지한다.
+  - 탭당 최대 5초의 독립 worker가 정확한 ID에 1회 종료를 요청하고 유효한 CDP 목록에서 소멸을 확인한다. 식별·종료 확인 실패는 고정된 stderr 메시지만 남긴다. 잠금·제출 상태·발행 결과·종료 코드·재시도 규칙은 유지한다.
+
 - **CDP 연결 실패 진단 로그 보강**
   - attach 실패 시 실제 적용한 제한 시간, 소요 시간, Playwright 예외 타입으로 구분한 `timeout` 또는 `other`를 기록한다.
   - `/json/list` 조회 실패 시 조회 소요 시간과 허용된 고정 사유를 기록한다. 실제 연결 1회, 성공한 연결 재사용, 진단 예산과 `publish/cdp-attach-failed` 결과를 유지한다.
@@ -66,8 +70,8 @@
 - **MK 기사 이미지 Stage3 공통 publisher opt-in**
   - `publish-post.sh --mk-article-images`와 현재 입력/run/외부 Stage2 validator+명시적 interpreter/출처 증거/새 private 증거 디렉터리를 모두 요구. CDP 전 mandatory draft, 발행 전 editor snapshot, 확인된 글 URL의 public snapshot을 동일 Stage2 증거 계약으로 검증. 환경변수/SEO 설정으로 gate를 끄거나 legacy로 낮출 수 없음
   - stdlib Python 3.9 호환 `mk_article_image_publisher.py` adapter 추가. 고정 순서 네 verified 파일의 SHA를 확인한 바이트를 기존 UI에 전달하고, 작업 전 observer로 추적한 유일한 새 첨부 노드의 실제 HTTPS src로 Stage2 receipt 생산. filename/개수/늦은 DOM 추정 금지, 파일 전달 뒤 불확실한 재전달 금지. 기사별 alt·figure figcaption AI disclosure, 실제 관찰한 카드 thumbnail `data-og-image`, 별도 배너 검증
-  - 현재 입력/자산/sidecar/엔진/validator 코드 identity·SHA 및 receipt/snapshot 변조를 단계 사이 재검사. 제출/발행 identity와 bounded 증거 보존. public 실패는 non-success·non-zero, 페이지 보존, 경고 전환/자동 재저장/재발행 없음
-  - 기존 Daum flags/OG 폴백/대표이미지/잠금/로그인/성공 탭 정리 유지. legacy `publish.sh`에는 Stage1 marker 원고 우회 방지 guard만 추가; Stage3 전용 JS는 legacy helper에 미러링하지 않음
+  - 현재 입력/자산/sidecar/엔진/validator 코드 identity·SHA 및 receipt/snapshot 변조를 단계 사이 재검사. 제출/발행 identity와 bounded 증거 보존. public 실패는 non-success·non-zero, 경고 전환/자동 재저장/재발행 없음
+  - 기존 Daum flags/OG 폴백/대표이미지/잠금/로그인 유지. legacy `publish.sh`에는 Stage1 marker 원고 우회 방지 guard 추가. Stage3 전용 JS는 legacy helper에 미러링하지 않음
   - 합성 Stage1-compatible JPEG/sidecar와 실제 외부 Stage2 validator의 오프라인 통합, UI mock 및 기존 회귀 검증. 외부 출처/engine/provider/CDP/실제 업로드·공개 fetch 미실행이며 live Tistory 호환성 증거 없음. Stage2 PR285 알려진 P2 후속은 외부 코드 수정/완화 없이 제한으로 문서화, 이미지 경로의 비이미지 embed 거부. 생성/cron Stage4 미구현
 
 - **카카오 간편로그인 프로필 앵커 선택 지원**
@@ -82,19 +86,11 @@
   - 간편로그인 URL 진입 후 계정 버튼의 지연 렌더링·활성화를 최대 15초 동안 0.25→0.5→1초 간격(남은 시간 이내)으로 대기. 표시된 독립 행의 전체 식별자가 정확히 일치하는 활성 네이티브 버튼이 유일할 때만 1회 선택하며, 중복은 즉시 중단하고 미일치·시간 초과 시 다른 계정/입력 폼으로 우회하지 않음
   - 대기 중 수동 인증 요구는 중단하고, 실제 입력 폼·인증 완료 화면으로 이동한 경우 이전 계정 버튼을 선택하지 않고 기존 처리로 연결. 지연 삽입·활성화·중복·인증 요구·이동·기한 만료를 가짜 시간 기반 합성 테스트로 검증
 
-- **mk-review 실행 소유 탭의 검증 성공 후 정리 및 실제 종료 확인**
-  - 발행 후 글 ID·URL 및 적용되는 사후 검증이 모두 확인되고 경고·불확실성이 없을 때 `mk-review`도 생성 시 캡처한 정확한 page target만 정리. 실패·발행 미확인·사후 편집/재저장/gap 불확실성·비공개 최신 글 대체 선택은 탭 보존
-  - Daum의 기존 성공 경로 정리 자격(경고 허용 포함)은 유지. 공용 정리의 종료 증거만 강화: 유일한 page target 일치 확인 → 정확한 ID에 1회 종료 요청 → 유효한 목록에서 소멸 확인. 닫기 응답만으로 성공 로그를 남기지 않음
-  - 표준 라이브러리 `cdp_owned_tab_cleanup.py` 독립 프로세스에 전체 5초 제한 적용. ID 누락/불일치·조회/종료 오류·시간 초과는 종료 미확인 로그만 남기며 검증된 발행 성공·종료 코드를 바꾸거나 재발행하지 않음
-  - 소멸 확인 재조회는 1초·2초 순 지수 백오프를 적용하고 남은 worker 4.5초 예산으로 대기를 제한. 외부 5초 제한 유지
-  - MK 사후 재저장은 기존 반환값/경고/성공 결과와 별도로 대화상자·공개/비공개 라디오·실제 저장 버튼 실행 및 저장 후 실제 `/manage/posts` 경로 이동을 모두 확인해야 탭 정리 허용. 평가/클릭/이동 오류·제어 누락·시간 초과·대화상자 소멸만 관측·편집 URL의 returnURL 문자열은 미확인으로 탭 보존. Daum 및 다른 호출자의 기존 재저장 동작 유지
-  - 기존 사용자 탭·브라우저/context와 다른 템플릿·레거시 경로 변경 없음. 실제 브라우저/발행 없이 mk/Daum 성공, 실패/불확실 경로, 사용자 탭 보호, target 누락/불일치, 응답 대 실제 소멸, 제한 시간 모의 회귀 검증
-
 - **현재 publish-post.sh의 제한 시간 있는 실제 CDP preflight와 읽기 전용 target 진단**
   - 잠금 후 에디터 생성·로그인 전에 실제 Playwright attach 1회, 성공 연결 재사용. `--cdp-connect-timeout-ms` / `TISTORY_CDP_CONNECT_TIMEOUT_MS`: 기본 15000ms, 허용 1000~60000ms
   - 실패 시 독립 프로세스 총 5초, 최대 8개 target, 각각 최대 750ms. 선택 `websocket-client`의 직접 page 채널 상수 평가만 정상 증거로 인정하며, 모듈 부재·지원 밖 target·전송 오류·예산 소진은 unknown. 새 필수 의존성·자동 설치 없음
   - 단계·소요 시간·제한된 target id/type·고정 상태/사유만 기록하고 URL 전체·제목·원시 예외·브라우저 메타데이터 생략. 진단 실패는 attach 오류를 가리지 않고 운영자 인터럽트 전파, 에디터 접근 전 fail-closed
-  - 기존 탭 상태를 보존하도록 URL 기반 newpost 자동 종료 두 경로 제거. 잠금·발행/이미지/OG/중복 게이트와 실행 소유 target의 기존 성공 후 정리 유지. 레거시 publish/login 변경 없음
+  - 기존 탭 상태를 보존하도록 URL 기반 newpost 자동 종료 두 경로 제거. 잠금·발행/이미지/OG/중복 게이트 유지
   - 오프라인 정상/정체 target·선택 전송 부재·예산/프로세스 종료·비밀 비노출 회귀 추가. 역사적 장애 target은 미확인이고 진단은 원인 확정 수단이 아님
 - **daum-trends 짝 소진(exhausted-pair) 확정 500/40002 plain-link 폴백** (2026-10-01 발행 abort 대응)
   - 배경: DCInside 마이너 갤러리 모바일 게시글(`m.dcinside.com/board/<g>/<no>`)은 짝 helper가 regular 데스크톱 경로(`gall.dcinside.com/board/view`)를 계산하지만 실제 canonical은 `/mgallery/board/view`라서, 원본 2회 + 계산된 짝 1회가 전부 HTTP 500 + payload `code=40002`로 확정 실패하고 발행 전체가 중단되던 문제
@@ -110,10 +106,6 @@
   - JS helper에 `convertPendingToPlainLink(url)`/`verifyOGPlainLink(url)` 추가 (`tistory-editor-helpers.js`/`tistory-publish.js` 양쪽 동일 소스, parity 테스트로 고정). 변환/검증 실패 시 발행 전 abort. helper preflight(`ensure_og_helpers`)는 이 두 함수를 폴백 opt-in일 때만 요구 — 비 opt-in 경로(mk-review, custom validator 등)는 구버전 helper 표면으로도 기존대로 동작하고, opt-in인데 주입 후에도 두 함수가 없으면 발행 전 abort. `cleanupOGResiduals()`는 마킹된 plain link를 (mk.co.kr 호스트 포함) 보존하고 `plainLinks` 수를 별도 보고하며, 마킹 없는 pending/naked 잔여물은 기존대로 제거
   - 관측성: `confirmed 500/code=40009 -> degraded to plain source link` 로그(원본 URL/phase 포함)와 최종 발행 결과 JSON의 `ogPlainLinkFallbacks`(`url`/`reason`/`phase`) — OG 카드로 라벨링하지 않음. Step 5와 unexpected-navigation 복구 경로는 같은 helper/적격성/집계 경로 공유
   - 보존된 2026-09-29 incident payload(인코딩 Wikipedia URL + 두 시도 기록)에서 파생한 repo 내 fixture와 replay/negative regression 테스트 추가
-- **Daum Trends 발행 탭 누적 방지**
-  - `daum-trends`가 발행과 기존 post-publish 검증을 모두 성공한 뒤, 그 실행이 생성한 정확한 CDP page target만 최대 5초로 best-effort 종료
-  - 다른 탭을 URL로 추측하거나 실패 경로에서 정리하지 않으며, target 식별·종료 실패는 성공 결과를 바꾸지 않음
-  - exact target 식별, 대상 한정, cleanup 예외 격리 regression 테스트 추가
 - **확정 500/40009 Daum 다음 기사 폴백** (뉴스 OG 카드 지속 scrap 실패 대응)
   - 뉴스 OG placeholder가 같은 트렌드 항목의 ordered 후보를 `data-og-fallback-urls`(공백 구분)로 실어 오면, 원본 1회 + 같은 URL 재시도 1회가 **둘 다 안전 연관된 HTTP 500 + payload `code=40009`로 확정**된 경우에만 첫 적격 v.daum.net 기사 후보를 정확히 1회 시도 (같은 URL 재시도 없음, 2차 후보 없음)
   - 후보 적격성은 보수적 v.daum.net 기사 계약(`/v/<id>`, query/fragment 금지)으로 재검증 — 검색 페이지·다른 Daum 서비스·커뮤니티 URL·외부 언론사·현재 URL·중복은 제외. 후보가 없으면 기존 fail-closed abort 유지

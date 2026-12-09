@@ -1,0 +1,228 @@
+"""Run the real shell entry points with a synthetic browser and CDP responses."""
+
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = Path(__file__).resolve().parent
+SCRIPTS = HERE.parent / 'scripts'
+FIXTURE = HERE / 'fixtures' / 'owned_tab_script_fixture.py'
+CONFIRMED = 'Run tab cleanup: target disappearance confirmed'
+UNCONFIRMED = 'Run tab cleanup: closure unconfirmed'
+
+
+class ScriptWiringTests(unittest.TestCase):
+    def invoke(self, script, scenario):
+        with tempfile.TemporaryDirectory(prefix='tistory-tab-fixture-') as tmp:
+            root = Path(tmp)
+            blog = root.name + '.example.test'
+            lock = Path(f'/tmp/tistory-publish-{blog}.lock')
+            self.addCleanup(lock.unlink, missing_ok=True)
+            self.post = f'https://{blog}/123'
+            python = root / 'python3'
+            python.write_text(f'#!/bin/bash\nexec {shlex.quote(sys.executable)} '
+                              f'{shlex.quote(str(FIXTURE))} "$@"\n')
+            python.chmod(0o700)
+            preexisting_url = f'https://{blog}/manage/' + (
+                'newpost/?type=post' if scenario == 'legacy-reuse' or script != 'publish.sh'
+                else 'posts/')
+            before = [{'id': 'user', 'type': 'page', 'url': preexisting_url,
+                       'title': 'fixture-sensitive-metadata'}]
+            (root / 'targets').write_text(json.dumps(before))
+            args = ['--blog', blog, '--cdp-port', '24680']
+            if script == 'login.sh':
+                credential = root / 'synthetic.json'
+                credential.write_text('{"email":"synthetic@example.test","password":"synthetic-test"}')
+                args += ['--cred-file', str(credential)]
+            else:
+                body = root / 'body.html'
+                body.write_text('<p>' + 'a' * 150 + '</p>')
+                args += ['--title', 'Fixture post', '--category', 'Fixture',
+                         '--body-file', str(body)]
+                if scenario.startswith('mk-'):
+                    banner = root / 'banner.jpg'
+                    banner.touch()
+                    args += ['--template', 'mk-review', '--banner', str(banner),
+                             '--mk-article-images', '--image-evidence-dir', str(root / 'evidence')]
+                elif script == 'publish-post.sh':
+                    args += ['--template', 'simple-post']
+            env = {
+                'PATH': str(root) + ':/usr/bin:/bin',
+                'TMPDIR': tmp,
+                'PYTHONIOENCODING': 'utf-8',
+                'PYTHONDONTWRITEBYTECODE': '1',
+                'TAB_TEST_ROOT': tmp,
+                'TAB_TEST_BLOG': blog,
+                'TAB_TEST_PORT': '24680',
+                'TAB_TEST_SCENARIO': scenario,
+                'ALLOW_DIRECT_TISTORY_PUBLISH': '1',
+            }
+            proc = subprocess.run(['/bin/bash', str(SCRIPTS / script), *args], env=env,
+                                  cwd=tmp, text=True, encoding='utf-8', capture_output=True,
+                                  timeout=15)
+            self.events = [json.loads(line) for line in (root / 'events').read_text().splitlines()]
+            self.before = before
+            self.after = json.loads((root / 'targets').read_text())
+            self.result = [json.loads(line) for line in proc.stdout.splitlines()
+                           if line.startswith('{"success"')]
+            self.stderr = proc.stderr
+            self.cleanup_lines = [line for line in proc.stderr.splitlines()
+                                  if line.startswith('Run tab cleanup:')]
+            return proc
+
+    def matching(self, kind):
+        return [event[1:] for event in self.events if event[0] == kind]
+
+    def index(self, kind, *details):
+        return next(i for i, entry in enumerate(self.events)
+                    if entry[:1 + len(details)] == [kind, *details])
+
+    def assert_owned_cleanup(self, *ids):
+        self.assertEqual(self.matching('capture'), [[target] for target in ids])
+        self.assertEqual(self.matching('detach'), [[target] for target in ids])
+        self.assertCountEqual([entry[0] for entry in self.matching('close')], ids)
+        self.assertEqual(self.after, self.before)
+        self.assertEqual(self.cleanup_lines, [CONFIRMED] * len(ids))
+        for target in ids:
+            self.assertLess(self.index('create', target), self.index('capture', target))
+            self.assertLess(self.index('capture', target), self.index('goto', target))
+            self.assertLess(self.index('close', target), self.index('disconnect'))
+
+    def test_login_already_authenticated_and_expected_errors(self):
+        for scenario, status, message in (
+                ('already-login', 0, '이미 로그인됨'),
+                ('login-challenge', 1, '사용자 인증이 필요합니다'),
+                ('login-form-error', 1, '로그인 자동화를 완료하지 못했습니다')):
+            with self.subTest(scenario=scenario):
+                proc = self.invoke('login.sh', scenario)
+                self.assertEqual(proc.returncode, status, proc.stderr)
+                self.assertIn(message, proc.stdout)
+                self.assertNotIn('fixture-sensitive-metadata', proc.stdout + proc.stderr)
+                self.assertEqual(self.matching('login_result'), [[True]])
+                self.assertLess(self.index('login_result'), self.index('close', 'owned-1'))
+                self.assert_owned_cleanup('owned-1')
+
+    def test_login_unhandled_navigation_exception_still_closes_owned_tab(self):
+        proc = self.invoke('login.sh', 'login-goto-error')
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn('fixture navigation failure', proc.stderr)
+        self.assert_owned_cleanup('owned-1')
+
+    def test_current_success_after_management_page_and_public_verification(self):
+        proc = self.invoke('publish-post.sh', 'success')
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.result[-1]['postUrl'], self.post)
+        self.assertEqual(self.matching('submit'), [['owned-1']])
+        self.assertLess(self.index('close', 'owned-2'), self.index('submit'))
+        self.assertLess(self.index('verify_public'), self.index('result'))
+        self.assertLess(self.index('result'), self.index('close', 'owned-1'))
+        self.assertTrue(self.matching('result')[-1][1])
+        self.assertTrue(all(held for _, _, held in self.matching('close')))
+        self.assert_owned_cleanup('owned-1', 'owned-2')
+
+    def test_current_unwinds_failures_and_keeps_duplicate_guard(self):
+        for scenario, ids, error in (
+                ('editor-fail', ('owned-1',), 'helper JS injection failed'),
+                ('duplicate', ('owned-1', 'owned-2'), 'duplicate preflight failed'),
+                ('exception', ('owned-1',), None)):
+            with self.subTest(scenario=scenario):
+                proc = self.invoke('publish-post.sh', scenario)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertEqual(self.matching('submit'), [])
+                if error:
+                    self.assertIn(error, self.result[-1]['error'])
+                    self.assertLess(self.index('result'), self.index('close', 'owned-1'))
+                else:
+                    self.assertIn('fixture editor failure', proc.stderr)
+                self.assert_owned_cleanup(*ids)
+
+    def test_current_post_submit_failure_keeps_original_result_and_never_resubmits(self):
+        for scenario, error in (('public-fail', 'public_body_empty'),
+                                ('target-closed', 'publish/target-closed')):
+            with self.subTest(scenario=scenario):
+                proc = self.invoke('publish-post.sh', scenario)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertEqual(self.result[-1]['error'], error)
+                if scenario == 'public-fail':
+                    self.assertEqual(self.result[0]['postUrl'], self.post)
+                self.assertEqual(self.matching('submit'), [['owned-1']])
+                self.assertTrue(all(flushed for _, flushed in self.matching('result')))
+                self.assertLess(self.index('result'), self.index('close', 'owned-1'))
+                self.assert_owned_cleanup('owned-1', 'owned-2')
+
+    def test_current_gap_probe_is_cleaned_on_return_and_exception(self):
+        for scenario, status in (('probe', 0), ('probe-error', 1)):
+            with self.subTest(scenario=scenario):
+                proc = self.invoke('publish-post.sh', scenario)
+                self.assertEqual(proc.returncode, status, proc.stderr)
+                self.assertEqual(self.matching('probe'), [['owned-3']])
+                self.assertLess(self.index('probe'), self.index('close', 'owned-3'))
+                self.assertLess(self.index('close', 'owned-3'), self.index('close', 'owned-1'))
+                self.assertEqual(self.matching('submit'), [['owned-1']])
+                self.assertEqual(self.matching('resave'), [['owned-1']])
+                self.assert_owned_cleanup('owned-1', 'owned-2', 'owned-3')
+
+    def test_mk_post_submit_failure_persists_known_or_unknown_identity_before_close(self):
+        for scenario, known in (('mk-known', True), ('mk-unknown', False)):
+            with self.subTest(scenario=scenario):
+                proc = self.invoke('publish-post.sh', scenario)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                result, = self.result
+                self.assertFalse(result['success'])
+                self.assertTrue(result['submitted'])
+                self.assertFalse(result['automaticRetryAllowed'])
+                self.assertEqual(result['postUrl'], self.post if known else None)
+                self.assertEqual(result['postId'], '123' if known else None)
+                self.assertEqual(result['phase'], 'public' if known else 'submit')
+                self.assertEqual(self.matching('submit'), [['owned-1']])
+                self.assertEqual(self.matching('resave'), [])
+                self.assertIn(['owned-1', result, True], self.matching('close'))
+                self.assertLess(self.index('result', result, True), self.index('close', 'owned-1'))
+                self.assert_owned_cleanup('owned-1', 'owned-2')
+
+    def test_legacy_verification_before_close_and_reused_tab_stays_open(self):
+        for scenario in ('legacy-warning', 'legacy-reuse'):
+            with self.subTest(scenario=scenario):
+                proc = self.invoke('publish.sh', scenario)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertTrue(self.result[-1]['success'])
+                self.assertLess(self.index('verify_public'), self.index('result'))
+                if scenario == 'legacy-reuse':
+                    self.assertIsNone(self.result[-1].get('warning'))
+                    self.assertEqual(self.matching('submit'), [['user']])
+                    self.assertEqual(self.matching('create'), [])
+                    self.assertEqual(self.matching('capture'), [])
+                    self.assertEqual(self.matching('close'), [])
+                    self.assertEqual(self.after, self.before)
+                else:
+                    self.assertEqual(self.result[-1]['warning'], 'public_body_empty')
+                    self.assertLess(self.index('result'), self.index('close', 'owned-1'))
+                    self.assert_owned_cleanup('owned-1')
+
+    def test_legacy_new_page_also_closes_on_failure_and_exception(self):
+        for scenario in ('editor-fail', 'exception'):
+            with self.subTest(scenario=scenario):
+                proc = self.invoke('publish.sh', scenario)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertEqual(self.matching('submit'), [])
+                self.assert_owned_cleanup('owned-1')
+
+    def test_unconfirmed_cleanup_has_bounded_requests_and_fixed_diagnostic(self):
+        for scenario, closes, list_calls, remaining in (
+                ('unknown-owner', 0, 0, 2), ('disconnected', 0, 1, 2),
+                ('malformed-before', 0, 1, 2), ('malformed-after', 1, 2, 1),
+                ('ack-only', 1, 4, 2)):
+            with self.subTest(scenario=scenario):
+                proc = self.invoke('login.sh', scenario)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(self.cleanup_lines, [UNCONFIRMED])
+                self.assertNotIn('fixture-sensitive-metadata', proc.stdout + proc.stderr)
+                self.assertEqual(len(self.matching('close')), closes)
+                self.assertEqual(len(self.matching('list')), list_calls)
+                self.assertEqual(len(self.after), remaining)
+                self.assertEqual(self.after[:1], self.before)

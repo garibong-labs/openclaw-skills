@@ -347,8 +347,9 @@ class PreflightTests(unittest.TestCase):
         self.assertNotIn('pg.close()', source)
         attach = source.index('browser = connect_preflight(')
         self.assertLess(source.index('publish_lock.acquire()'), attach)
-        self.assertLess(attach, source.index('page = ctx0.new_page()'))
-        self.assertIn("fail('publish/cdp-attach-failed')", source[attach:source.index('page = ctx0.new_page()')])
+        create = source.index('page = tabs.enter_context(owned_page(ctx0, CDP_PORT))')
+        self.assertLess(attach, create)
+        self.assertIn("fail('publish/cdp-attach-failed')", source[attach:create])
         self.assertIn('${TISTORY_CDP_CONNECT_TIMEOUT_MS:-15000}', source)
 
 
