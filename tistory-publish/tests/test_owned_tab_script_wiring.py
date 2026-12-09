@@ -17,7 +17,7 @@ UNCONFIRMED = 'Run tab cleanup: closure unconfirmed'
 
 
 class ScriptWiringTests(unittest.TestCase):
-    def invoke(self, script, scenario):
+    def invoke(self, script, scenario, *, proxy_env=None, cdp_port='24680'):
         with tempfile.TemporaryDirectory(prefix='tistory-tab-fixture-') as tmp:
             root = Path(tmp)
             blog = root.name + '.example.test'
@@ -34,7 +34,7 @@ class ScriptWiringTests(unittest.TestCase):
             before = [{'id': 'user', 'type': 'page', 'url': preexisting_url,
                        'title': 'fixture-sensitive-metadata'}]
             (root / 'targets').write_text(json.dumps(before))
-            args = ['--blog', blog, '--cdp-port', '24680']
+            args = ['--blog', blog, '--cdp-port', cdp_port]
             if script == 'login.sh':
                 credential = root / 'synthetic.json'
                 credential.write_text('{"email":"synthetic@example.test","password":"synthetic-test"}')
@@ -62,10 +62,13 @@ class ScriptWiringTests(unittest.TestCase):
                 'TAB_TEST_SCENARIO': scenario,
                 'ALLOW_DIRECT_TISTORY_PUBLISH': '1',
             }
+            env.update(proxy_env or {})
             proc = subprocess.run(['/bin/bash', str(SCRIPTS / script), *args], env=env,
                                   cwd=tmp, text=True, encoding='utf-8', capture_output=True,
                                   timeout=15)
-            self.events = [json.loads(line) for line in (root / 'events').read_text().splitlines()]
+            events_path = root / 'events'
+            self.events = [json.loads(line) for line in events_path.read_text().splitlines()
+                           ] if events_path.exists() else []
             self.before = before
             self.after = json.loads((root / 'targets').read_text())
             self.result = [json.loads(line) for line in proc.stdout.splitlines()
@@ -111,6 +114,44 @@ class ScriptWiringTests(unittest.TestCase):
         proc = self.invoke('login.sh', 'login-goto-error')
         self.assertEqual(proc.returncode, 1)
         self.assertIn('fixture navigation failure', proc.stderr)
+        self.assert_owned_cleanup('owned-1')
+
+    def test_login_driver_exempts_only_its_cdp_endpoint(self):
+        endpoint = '127.0.0.1:24680'
+        proxy = {'HTTP_PROXY': 'http://proxy.example.test:8080',
+                 'https_proxy': 'http://proxy.example.test:8081',
+                 'ALL_PROXY': 'http://proxy.example.test:8082'}
+        for before, after in (
+                ({}, {'NO_PROXY': endpoint}),
+                ({'no_proxy': '', 'NO_PROXY': '.example.test localhost'},
+                 {'no_proxy': '', 'NO_PROXY': '.example.test localhost,' + endpoint}),
+                ({'no_proxy': '.example.test,127.0.0.1:12345', 'NO_PROXY': '*',
+                  'npm_config_no_proxy': 'internal.example.test',
+                  'NPM_CONFIG_NO_PROXY': 'upper.example.test'},
+                 {'no_proxy': '.example.test,127.0.0.1:12345,' + endpoint, 'NO_PROXY': '*',
+                  'npm_config_no_proxy': 'internal.example.test,' + endpoint,
+                  'NPM_CONFIG_NO_PROXY': 'upper.example.test,' + endpoint}),
+                ({'no_proxy': endpoint, 'NPM_CONFIG_NO_PROXY': '*'},
+                 {'no_proxy': endpoint, 'NPM_CONFIG_NO_PROXY': '*'})):
+            with self.subTest(before=before):
+                proc = self.invoke('login.sh', 'login-proxy', proxy_env={**proxy, **before})
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(self.matching('driver_proxy_env'), [[{**proxy, **after}]])
+                self.assert_owned_cleanup('owned-1')
+
+    def test_login_rejects_invalid_ports_without_starting_driver(self):
+        for port in ('65536', '0', '24680@other.example.test', '24680/extra'):
+            with self.subTest(port=port):
+                proc = self.invoke('login.sh', 'login-proxy', cdp_port=port)
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn('--cdp-port must be 1..65535', proc.stderr)
+                self.assertEqual(self.events, [])
+
+    def test_login_normalizes_decimal_cdp_port(self):
+        proc = self.invoke('login.sh', 'login-proxy', cdp_port='02468',
+                           proxy_env={'TAB_TEST_PORT': '2468'})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.matching('driver_proxy_env'), [[{'NO_PROXY': '127.0.0.1:2468'}]])
         self.assert_owned_cleanup('owned-1')
 
     def test_current_success_after_management_page_and_public_verification(self):

@@ -30,6 +30,12 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ ! "$CDP_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$CDP_PORT < 1 || 10#$CDP_PORT > 65535 )); then
+  echo "--cdp-port must be 1..65535" >&2
+  exit 1
+fi
+CDP_PORT=$((10#$CDP_PORT))
+
 if [[ -z "$CRED_FILE" ]]; then
   echo "❌ 자격증명 파일 미지정"
   echo "   사용: bash login.sh --cred-file /path/to/credentials.json"
@@ -43,7 +49,7 @@ if [[ ! -f "$CRED_FILE" ]]; then
 fi
 
 python3 - "$CDP_PORT" "$CRED_FILE" "$BLOG" "$SCRIPT_DIR" << 'PYTHON_SCRIPT'
-import sys, json, time, re
+import sys, json, time, re, os
 from contextlib import ExitStack
 from urllib.parse import urlsplit
 
@@ -160,6 +166,18 @@ def complete_kakao_login(page, kakao_id, kakao_pw, login_domains):
     wait_login_state(page, login_domains, allow_form=False)
 
 
+def exempt_local_cdp_from_proxy(port):
+    # The Playwright driver inherits this environment when it starts. Its
+    # npm_config_no_proxy can take precedence over the standard exclusion list.
+    endpoint = f'127.0.0.1:{port}'
+    for key in ('no_proxy', 'NO_PROXY', 'npm_config_no_proxy', 'NPM_CONFIG_NO_PROXY'):
+        value = os.environ.get(key)
+        if value and value != '*' and endpoint not in re.split(r'[,\s]+', value):
+            os.environ[key] = f'{value},{endpoint}'
+    if not (os.environ.get('no_proxy') or os.environ.get('NO_PROXY')):
+        os.environ['NO_PROXY'] = endpoint
+
+
 CDP_PORT = sys.argv[1]
 CRED_FILE = sys.argv[2]
 BLOG = sys.argv[3].strip()
@@ -187,6 +205,7 @@ if not kakao_id or not kakao_pw:
 
 from playwright.sync_api import sync_playwright
 
+exempt_local_cdp_from_proxy(CDP_PORT)
 with sync_playwright() as p, ExitStack() as tabs:
     browser = p.chromium.connect_over_cdp(CDP_URL)
     ctx = browser.contexts[0] if browser.contexts else browser.new_context()

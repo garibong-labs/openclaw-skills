@@ -246,6 +246,10 @@ class Context:
 
 class Playwright:
     def __enter__(self):
+        if SCENARIO == 'login-proxy':
+            keys = ('no_proxy', 'NO_PROXY', 'npm_config_no_proxy', 'NPM_CONFIG_NO_PROXY',
+                    'HTTP_PROXY', 'https_proxy', 'ALL_PROXY')
+            event('driver_proxy_env', {key: os.environ[key] for key in keys if key in os.environ})
         self.chromium = SimpleNamespace(connect_over_cdp=self.connect)
         return self
 
