@@ -183,6 +183,7 @@ ALLOW_DIRECT_TISTORY_PUBLISH=1 bash scripts/publish-post.sh \
 | `TISTORY_PUBLISH_LOCK_MODE` | `wait`(대기, 기본) 또는 `fail`(즉시 실패) |
 
 `publish-post.sh`가 로그인 복구를 실행할 때는 현재 발행 대상의 `--blog`와 `--cdp-port`를 그대로 `login.sh`에 전달한다. `login.sh`도 `--cdp-port`를 직접 받으며, 인자가 없으면 `TISTORY_CDP_PORT` 값을 기본값으로 사용한다.
+`login.sh`는 1~65535 범위의 포트만 받는다. 선택한 로컬 CDP 주소만 해당 프로세스의 `NO_PROXY` 계열 예외에 추가하며, 기존 예외·외부 프록시와 공유 크롬의 설정은 바꾸지 않는다.
 
 ## 중복 발행 방지
 
