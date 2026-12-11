@@ -44,44 +44,54 @@ if [[ -z "$CRED_FILE" ]]; then
 fi
 
 if [[ ! -f "$CRED_FILE" ]]; then
-  echo "❌ 자격증명 파일 없음: $CRED_FILE"
+  echo "❌ 자격증명 파일 없음"
   exit 1
 fi
 
-python3 - "$CDP_PORT" "$CRED_FILE" "$BLOG" "$SCRIPT_DIR" << 'PYTHON_SCRIPT'
+exec python3 - "$CDP_PORT" "$CRED_FILE" "$BLOG" "$SCRIPT_DIR" << 'PYTHON_SCRIPT'
 import sys, json, time, re, os
 from contextlib import ExitStack
 from urllib.parse import urlsplit
 
 sys.path.insert(0, sys.argv[4])
 from cdp_owned_tab_cleanup import owned_page
+from tistory_editor_access import (EDITOR_UNCONFIRMED_EXIT, EDITOR_UNCONFIRMED_MESSAGE,
+                                   canonical_editor_host, has_human_challenge,
+                                   matches_editor_navigation, normalize_blog_host, secure_host)
 
 
 class LoginStopped(Exception):
     pass
 
 
+class HumanChallenge(LoginStopped):
+    pass
+
+
+def login_diagnostic(stage, result, started):
+    elapsed = int((time.monotonic() - started) * 1000)
+    print(f'Tistory login: stage={stage} result={result} elapsed_ms={elapsed}',
+          file=sys.stderr, flush=True)
+
+
+def is_login_page(url, blog):
+    host = secure_host(url)
+    if host in ('accounts.kakao.com', 'kauth.kakao.com', 'logins.daum.net'):
+        return True
+    if not host or not (host == blog or host == 'tistory.com' or host.endswith('.tistory.com')):
+        return False
+    path = urlsplit(url).path
+    return path == '/auth/login' or path.startswith('/auth/login/')
+
+
 def guard_human_challenge(page):
-    # 표시된 인증 요구만 검사하며 본문/URL/예외 원문은 출력하지 않는다.
-    path = urlsplit(page.url).path.lower()
-    challenge = page.locator(
-        'iframe[src*="captcha" i], iframe[title*="challenge" i], '
-        'iframe[title*="recaptcha" i], input[autocomplete="one-time-code"], '
-        'input[name*="otp" i], input[name*="captcha" i], '
-        '[id*="captcha" i], [class*="captcha" i]')
-    text = page.locator('body').inner_text(timeout=2000)
-    if (any(challenge.nth(i).is_visible() for i in range(challenge.count()))
-            or re.search(r'/(?:captcha|challenge|two[-_]?step|2fa|mfa|verify)(?:/|$)', path)
-            or re.search(r'captcha|2단계\s*인증|추가\s*인증|본인\s*인증|'
-                         r'인증\s*번호|보안\s*문자|로봇이\s*아닙|'
-                         r'two[- ](?:step|factor)|verification\s*code|verify\s+you\s+are\s+human',
-                         text, re.I)):
-        raise LoginStopped('사용자 인증이 필요합니다. 브라우저에서 직접 인증 후 다시 실행하세요.')
+    if has_human_challenge(page):
+        raise HumanChallenge('사용자 인증이 필요합니다. 브라우저에서 직접 인증 후 다시 실행하세요.')
 
 
 def is_simple_login(page):
-    url = urlsplit(page.url)
-    return url.hostname == 'accounts.kakao.com' and url.path.rstrip('/') == '/login/simple'
+    url = page.url
+    return secure_host(url) == 'accounts.kakao.com' and urlsplit(url).path.rstrip('/') == '/login/simple'
 
 
 def login_form(page):
@@ -91,7 +101,7 @@ def login_form(page):
     return ids, passwords
 
 
-def select_simple_account(page, expected_id, login_domains):
+def select_simple_account(page, expected_id, blog):
     guard_human_challenge(page)
     if not expected_id or any(mark in expected_id for mark in ('*', '…', '•')):
         raise LoginStopped('완전한 예상 계정 식별자가 필요합니다. 자격증명 설정을 확인하세요.')
@@ -101,13 +111,13 @@ def select_simple_account(page, expected_id, login_domains):
         guard_human_challenge(page)
         matches = []
         if time.monotonic() < deadline:
-            if not any(x in page.url for x in login_domains):
-                return 'authenticated'
-            if not is_simple_login(page):
+            if not is_login_page(page.url, blog):
+                return 'left-login'
+            if not is_simple_login(page) and secure_host(page.url) == 'accounts.kakao.com':
                 ids, passwords = login_form(page)
                 if ids.count() and passwords.count():
                     return 'form'
-            else:
+            elif is_simple_login(page):
                 buttons = page.locator('button, a.wrap_profile[role="button"]')
                 for i in range(buttons.count()):
                     button = buttons.nth(i)
@@ -131,39 +141,140 @@ def select_simple_account(page, expected_id, login_domains):
             delay = min(delay * 2, 1.0)
 
 
-def wait_login_state(page, login_domains, allow_simple=False, allow_form=True):
+def wait_login_state(page, blog, allow_simple=False, allow_form=True):
     deadline = time.monotonic() + 15
     while True:
         guard_human_challenge(page)
-        if not any(x in page.url for x in login_domains):
-            return 'authenticated'
+        if not is_login_page(page.url, blog):
+            return 'left-login'
         if allow_simple and is_simple_login(page):
             return 'simple'
-        ids, passwords = login_form(page)
-        if allow_form and not is_simple_login(page) and ids.count() and passwords.count():
-            return 'form'
+        if allow_form and not is_simple_login(page) and secure_host(page.url) == 'accounts.kakao.com':
+            ids, passwords = login_form(page)
+            if ids.count() and passwords.count():
+                return 'form'
         if time.monotonic() >= deadline:
             raise LoginStopped('로그인 화면 전환을 확인하지 못했습니다. '
                                '브라우저에서 로그인 상태를 확인 후 다시 실행하세요.')
         time.sleep(0.2)
 
 
-def complete_kakao_login(page, kakao_id, kakao_pw, login_domains):
-    state = wait_login_state(page, login_domains, allow_simple=True)
-    if state == 'simple':
-        state = select_simple_account(page, kakao_id, login_domains)
-        if state == 'selected':
-            state = wait_login_state(page, login_domains)
-    if state == 'authenticated':
-        return
+class SubmitObservation:
+    """Observe at most one Kakao POST on the owned page; never read its payload."""
+
+    def __init__(self, page, started):
+        self.page = page
+        self.started = started
+        self.seen = None
+        self.response_seen = False
+
+    def on_request(self, request):
+        if (self.seen is None and request.method == 'POST'
+                and secure_host(request.url) == 'accounts.kakao.com'
+                and urlsplit(request.url).path.rstrip('/') in (
+                    '/login', '/login/authenticate', '/weblogin/auth', '/weblogin/authenticate',
+                    '/api/v2/login/authenticate.json')):
+            # Requests from an iframe or from a worker aren't the form submit.
+            try:
+                matches = request.frame == self.page.main_frame
+            except Exception:
+                matches = False
+            if matches:
+                self.seen = request
+                login_diagnostic('form-request', 'observed', self.started)
+
+    def on_response(self, response):
+        if self.seen is not None and response.request == self.seen and not self.response_seen:
+            self.response_seen = True
+            login_diagnostic('form-response', 'observed', self.started)
+
+
+def submit_password_form(page, blog):
+    started = time.monotonic()
+    observation = SubmitObservation(page, started)
+    with ExitStack() as cleanup:
+        for event, callback in (('request', observation.on_request),
+                                ('response', observation.on_response)):
+            page.on(event, callback)
+            cleanup.callback(page.remove_listener, event, callback)
+        try:
+            try:
+                page.locator('button[type="submit"]:visible, button:has-text("로그인"):visible').first.click(timeout=5000)
+            except Exception:
+                login_diagnostic('form-click', 'unconfirmed', started)
+                raise
+            login_diagnostic('form-click', 'completed', started)
+            try:
+                wait_login_state(page, blog, allow_form=False)
+            except HumanChallenge:
+                login_diagnostic('post-submit-transition', 'human-challenge', started)
+                raise
+            except Exception:
+                login_diagnostic('post-submit-transition', 'unconfirmed', started)
+                raise
+            login_diagnostic('post-submit-transition', 'left-login', started)
+        finally:
+            if observation.seen is None:
+                login_diagnostic('form-request', 'not-observed', started)
+            elif not observation.response_seen:
+                login_diagnostic('form-response', 'not-observed', started)
+
+
+def guard_password_form(page):
     guard_human_challenge(page)
+    if secure_host(page.url) != 'accounts.kakao.com':
+        raise LoginStopped('카카오 로그인 양식의 출처를 확인하지 못했습니다.')
+
+
+def complete_kakao_login(page, kakao_id, kakao_pw, blog):
+    stage = 'initial-login-state'
+    started = time.monotonic()
+    try:
+        state = wait_login_state(page, blog, allow_simple=True)
+        if state == 'simple':
+            stage = 'simple-account-selection'
+            started = time.monotonic()
+            state = select_simple_account(page, kakao_id, blog)
+            if state == 'selected':
+                stage = 'post-selection-transition'
+                started = time.monotonic()
+                state = wait_login_state(page, blog)
+    except HumanChallenge:
+        login_diagnostic(stage, 'human-challenge', started)
+        raise
+    except Exception:
+        login_diagnostic(stage, 'unconfirmed', started)
+        raise
+    if state == 'left-login':
+        return
+    guard_password_form(page)
     ids, passwords = login_form(page)
     ids.first.fill(kakao_id, timeout=5000)
-    guard_human_challenge(page)
+    guard_password_form(page)
     passwords.first.fill(kakao_pw, timeout=5000)
-    guard_human_challenge(page)
-    page.locator('button[type="submit"]:visible, button:has-text("로그인"):visible').first.click(timeout=5000)
-    wait_login_state(page, login_domains, allow_form=False)
+    guard_password_form(page)
+    submit_password_form(page, blog)
+
+
+def verify_manage_editor(page, response, blog, canonical=None):
+    started = time.monotonic()
+    try:
+        guard_human_challenge(page)
+        if (not matches_editor_navigation(response, page.url, blog, canonical)
+                or not 200 <= response.status < 300):
+            raise LoginStopped('티스토리 관리 화면 접근을 확인하지 못했습니다.')
+        # The current publisher uses this exact title control in the editor.
+        page.locator('#post-title-inp').wait_for(state='visible', timeout=25000)
+        guard_human_challenge(page)
+        if not matches_editor_navigation(response, page.url, blog, canonical):
+            raise LoginStopped('티스토리 관리 화면 접근을 확인하지 못했습니다.')
+    except LoginStopped:
+        login_diagnostic('manage-screen', 'unconfirmed', started)
+        raise
+    except Exception:
+        login_diagnostic('manage-screen', 'unconfirmed', started)
+        raise LoginStopped('티스토리 관리 화면 접근을 확인하지 못했습니다.') from None
+    login_diagnostic('manage-screen', 'verified', started)
 
 
 def exempt_local_cdp_from_proxy(port):
@@ -180,12 +291,20 @@ def exempt_local_cdp_from_proxy(port):
 
 CDP_PORT = sys.argv[1]
 CRED_FILE = sys.argv[2]
-BLOG = sys.argv[3].strip()
+BLOG = normalize_blog_host(sys.argv[3])
+if BLOG is None:
+    print('❌ 블로그 호스트 이름을 확인하세요.', flush=True)
+    sys.exit(1)
 CDP_URL = f"http://127.0.0.1:{CDP_PORT}"
 TARGET_URL = f"https://{BLOG}/manage/newpost/?type=post" if BLOG else "https://www.tistory.com/manage/newpost/?type=post"
+CANONICAL_EDITOR_HOST = canonical_editor_host(BLOG, os.environ.get('TISTORY_EDITOR_HOST_PAIR', ''))
 
-with open(CRED_FILE) as f:
-    content = f.read()
+try:
+    with open(CRED_FILE) as f:
+        content = f.read()
+except (OSError, UnicodeError):
+    print('❌ 자격증명 파일을 읽을 수 없음', flush=True)
+    sys.exit(1)
 # Support both JSON and YAML-like (key: value) format
 kakao_id = ""
 kakao_pw = ""
@@ -211,34 +330,49 @@ with sync_playwright() as p, ExitStack() as tabs:
     ctx = browser.contexts[0] if browser.contexts else browser.new_context()
     page = tabs.enter_context(owned_page(ctx, CDP_PORT))
 
-    print(f"[{time.strftime('%H:%M:%S')}] Tistory 로그인 확인: {TARGET_URL}")
-    page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=20000)
-
-    login_domains = ["auth/login", "accounts.kakao.com", "logins.daum.net", "kauth.kakao.com"]
+    print('Tistory 로그인 확인', flush=True)
     try:
+        started = time.monotonic()
+        try:
+            response = page.goto(TARGET_URL, wait_until='domcontentloaded', timeout=20000)
+        except Exception:
+            login_diagnostic('initial-navigation', 'unconfirmed', started)
+            raise
+        if not is_login_page(page.url, BLOG):
+            verify_manage_editor(page, response, BLOG, CANONICAL_EDITOR_HOST)
+            print('✅ 이미 로그인됨', flush=True)
+            sys.exit(0)
+        login_diagnostic('initial-navigation', 'login-required', started)
         guard_human_challenge(page)
-    except LoginStopped as exc:
-        print(f"❌ {exc}", flush=True)
-        sys.exit(1)
-    except Exception:
-        print('❌ 로그인 화면을 확인하지 못했습니다. 브라우저에서 직접 확인 후 다시 실행하세요.', flush=True)
-        sys.exit(1)
-    if not any(x in page.url for x in login_domains):
-        print(f"✅ 이미 로그인됨 ({page.url})", flush=True)
-        sys.exit(0)
-
-    try:
-        guard_human_challenge(page)
-        # 카카오계정으로 로그인 버튼 클릭 (이미 카카오 화면이면 생략)
-        if urlsplit(page.url).hostname != 'accounts.kakao.com':
+        host = secure_host(page.url)
+        if host not in ('accounts.kakao.com', 'kauth.kakao.com', 'logins.daum.net'):
+            started = time.monotonic()
             try:
                 page.locator('a:has-text("카카오계정으로 로그인"), button:has-text("카카오계정으로 로그인")').first.click(timeout=5000)
-                page.wait_for_url(lambda url: "kakao" in url, timeout=10000)
+                page.wait_for_url(lambda url: secure_host(url) == 'accounts.kakao.com', timeout=10000)
             except Exception:
-                pass  # 아래 상태 확인에서 전환 실패도 제한 시간 내 중단
-        complete_kakao_login(page, kakao_id, kakao_pw, login_domains)
-        page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=20000)
-        guard_human_challenge(page)
+                login_diagnostic('kakao-entry', 'unconfirmed', started)
+            else:
+                login_diagnostic('kakao-entry', 'observed', started)
+        complete_kakao_login(page, kakao_id, kakao_pw, BLOG)
+        started = time.monotonic()
+        try:
+            response = page.goto(TARGET_URL, wait_until='domcontentloaded', timeout=20000)
+        except Exception:
+            login_diagnostic('manage-screen', 'unconfirmed', started)
+            raise
+        try:
+            verify_manage_editor(page, response, BLOG, CANONICAL_EDITOR_HOST)
+        except HumanChallenge:
+            raise
+        except LoginStopped:
+            # Only a completed login flow on an explicitly bound editor route
+            # can request a fresh proof. Redirects to other hosts are not proof.
+            if not BLOG or not matches_editor_navigation(response, page.url, BLOG, CANONICAL_EDITOR_HOST):
+                raise
+            guard_human_challenge(page)
+            print(EDITOR_UNCONFIRMED_MESSAGE, flush=True)
+            sys.exit(EDITOR_UNCONFIRMED_EXIT)
     except LoginStopped as exc:
         print(f"❌ {exc}", flush=True)
         sys.exit(1)
@@ -246,8 +380,5 @@ with sync_playwright() as p, ExitStack() as tabs:
         # Playwright 예외에는 입력값/DOM이 포함될 수 있으므로 원문 출력 금지.
         print('❌ 로그인 자동화를 완료하지 못했습니다. 브라우저에서 로그인 상태를 확인 후 다시 실행하세요.', flush=True)
         sys.exit(1)
-    if any(x in page.url for x in login_domains):
-        print('❌ 로그인 후에도 로그인 페이지 유지됨. 브라우저에서 직접 확인하세요.', flush=True)
-        sys.exit(1)
-    print(f"✅ 로그인 성공 → {page.url}", flush=True)
+    print('✅ 로그인 성공', flush=True)
 PYTHON_SCRIPT

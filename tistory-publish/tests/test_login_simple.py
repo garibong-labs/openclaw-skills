@@ -1,8 +1,12 @@
 """Offline AST tests: no credential files, Playwright import, CDP or network."""
 import ast
+from contextlib import ExitStack, redirect_stderr
+from io import StringIO
 from html.parser import HTMLParser
 from pathlib import Path
 import re
+import sys
+from types import SimpleNamespace
 import unittest
 from urllib.parse import urlsplit
 
@@ -10,7 +14,7 @@ from urllib.parse import urlsplit
 SCRIPT = Path(__file__).resolve().parents[1] / 'scripts' / 'login.sh'
 EXPECTED = 'owner@example.test'
 PASSWORD = 'synthetic-password'
-DOMAINS = ['auth/login', 'accounts.kakao.com', 'logins.daum.net', 'kauth.kakao.com']
+BLOG = 'blog.example.test'
 SIMPLE = 'https://accounts.kakao.com/login/simple/'
 FORM = 'https://accounts.kakao.com/login/'
 AUTH = 'https://blog.example.test/manage/newpost/'
@@ -123,6 +127,14 @@ class Page:
         self.password = Element()
         self.submit = Element(action=lambda: self.transition(AUTH))
         self.has_form = url == FORM
+        self.main_frame = object()
+        self.listeners = {}
+
+    def on(self, event, callback):
+        self.listeners[event] = callback
+
+    def remove_listener(self, event, callback):
+        assert self.listeners.pop(event) == callback
 
     def transition(self, url):
         self.url = url
@@ -155,12 +167,18 @@ class SimpleLoginTests(unittest.TestCase):
         tree = ast.parse(source)
         nodes = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef))]
         self.clock = Clock()
-        self.ns = {'time': self.clock, 're': re, 'urlsplit': urlsplit}
+        with open(SCRIPT.with_name('tistory_editor_access.py')) as helper:
+            self.ns = {}
+            exec(compile(helper.read(), helper.name, 'exec'), self.ns)
+        self.ns.update({'time': self.clock, 're': re, 'urlsplit': urlsplit,
+                   'sys': sys, 'ExitStack': ExitStack})
         exec(compile(ast.Module(body=nodes, type_ignores=[]), str(SCRIPT), 'exec'), self.ns)
         self.stopped = self.ns['LoginStopped']
 
     def run_login(self, page):
-        self.ns['complete_kakao_login'](page, EXPECTED, PASSWORD, DOMAINS)
+        self.logs = StringIO()
+        with redirect_stderr(self.logs):
+            self.ns['complete_kakao_login'](page, EXPECTED, PASSWORD, BLOG)
 
     def assert_stops(self, page):
         with self.assertRaises(self.stopped) as caught:
@@ -510,6 +528,146 @@ class SimpleLoginTests(unittest.TestCase):
         self.assert_stops(page)
         self.assertEqual(page.submit.clicks, 1)
         self.assertLess(self.clock.now, 15.3)
+        self.assertIn('stage=form-click result=completed', self.logs.getvalue())
+        self.assertIn('stage=form-request result=not-observed', self.logs.getvalue())
+        self.assertIn('stage=post-submit-transition result=unconfirmed', self.logs.getvalue())
+        self.assertFalse(page.listeners)
+
+    def test_tistory_login_route_accepts_only_exact_path_or_child_segments(self):
+        is_login = self.ns['is_login_page']
+        for url, expected in (
+                (f'https://{BLOG}/auth/login', True),
+                ('https://www.tistory.com/auth/login/?next=editor', True),
+                ('https://fixture.tistory.com/auth/login/continue', True),
+                (f'https://{BLOG}/auth/login/continue?next=editor', True),
+                (f'https://{BLOG}/auth/login-other', False),
+                (f'https://{BLOG}/manage/newpost?next=/auth/login/continue', False),
+                ('https://fixture.tistory.com.example.test/auth/login/continue', False),
+                (f'http://{BLOG}/auth/login/continue', False),
+                (f'https://{BLOG}:444/auth/login/continue', False),
+                ('https://accounts.kakao.com/login/', True)):
+            with self.subTest(url=url):
+                self.assertEqual(is_login(url, BLOG), expected)
+
+    def test_blog_normalization_does_not_silently_change_host_identity(self):
+        normalize = self.ns['normalize_blog_host']
+        self.assertEqual(normalize('  '), '')
+        self.assertEqual(normalize(' Blog.Example.TEST '), 'blog.example.test')
+        self.assertEqual(normalize('한글.example'), 'xn--bj0bj06e.example')
+        self.assertEqual(normalize('xn--fa-hia.example'), 'xn--fa-hia.example')
+        for malformed in ('https://한글.example', '한글.example:443', 'user@한글.example',
+                          '한글.example/path', '한글。example.test', '한글..example',
+                          '한글\\.example', '한글.example.', 'faß.example', 'ａｂｃ.example',
+                          'a' * 64 + '.example'):
+            with self.subTest(malformed=malformed):
+                self.assertIsNone(normalize(malformed))
+        canonical = self.ns['canonical_editor_host']
+        self.assertEqual(canonical('xn--bj0bj06e.example', '한글.example=editor.tistory.com'),
+                         'editor.tistory.com')
+        self.assertIsNone(canonical('fass.example', 'faß.example=editor.tistory.com'))
+
+    def test_manage_editor_origin_and_path_boundaries(self):
+        is_editor = self.ns['is_manage_editor']
+        for blog, url, expected in (
+                ('', 'https://www.tistory.com/manage/newpost/', True),
+                ('', 'https://first-blog.tistory.com/manage/newpost/?type=post', True),
+                (BLOG, AUTH, True),
+                (BLOG, 'https://first-blog.tistory.com/manage/newpost/', False),
+                ('', 'https://nottistory.com/manage/newpost/', False),
+                (BLOG, f'https://{BLOG}:444/manage/newpost/', False),
+                (BLOG, f'https://{BLOG}/manage/newpost/123', False),
+                (BLOG, f'http://{BLOG}/manage/newpost/', False),
+                (BLOG, f'https://user@{BLOG}/manage/newpost/', False)):
+            with self.subTest(blog=blog, url=url):
+                self.assertEqual(is_editor(url, blog), expected)
+
+    def test_manage_editor_waits_for_visible_title_and_rechecks_navigation(self):
+        for outcome in ('delayed-title', 'hidden-title', 'redirect'):
+            with self.subTest(outcome=outcome), redirect_stderr(StringIO()):
+                self.clock = self.ns['time'] = Clock()
+                page = Page(AUTH)
+                original_locator = page.locator
+
+                def wait_for(*, state, timeout):
+                    self.assertEqual(state, 'visible')
+                    self.assertGreaterEqual(timeout, 6000)
+                    self.assertLessEqual(timeout, 30000)
+                    self.clock.sleep(6)
+                    if outcome == 'hidden-title':
+                        raise RuntimeError('private-marker')
+                    if outcome == 'redirect':
+                        page.transition(FORM)
+
+                page.locator = lambda selector: (SimpleNamespace(wait_for=wait_for)
+                    if selector == '#post-title-inp' else original_locator(selector))
+                response = SimpleNamespace(status=200, url=AUTH)
+                verify = self.ns['verify_manage_editor']
+                if outcome == 'delayed-title':
+                    verify(page, response, BLOG)
+                    self.assertEqual(self.clock.now, 6)
+                else:
+                    with self.assertRaises(self.stopped) as error:
+                        verify(page, response, BLOG)
+                    self.assertNotIn('private-marker', str(error.exception))
+
+    def test_json_auth_request_matches_only_the_exact_kakao_main_frame_post(self):
+        page = Page(FORM)
+        observer = self.ns['SubmitObservation'](page, self.clock.monotonic())
+        path = '/api/v2/login/authenticate.json'
+        base = 'https://accounts.kakao.com'
+        with redirect_stderr(StringIO()) as logs:
+            for method, url, frame in (
+                    ('POST', base + path + '.extra', page.main_frame),
+                    ('POST', base + '/api/v2/login/talk_tms_auth/poll.json', page.main_frame),
+                    ('GET', base + path, page.main_frame),
+                    ('POST', base + path, object()),
+                    ('POST', 'https://accounts.kakao.com.example.test' + path, page.main_frame)):
+                observer.on_request(SimpleNamespace(method=method, url=url, frame=frame))
+                self.assertIsNone(observer.seen)
+            request = SimpleNamespace(method='POST', url=base + path + '?private-marker',
+                                      frame=page.main_frame)
+            observer.on_request(request)
+            observer.on_response(SimpleNamespace(request=request))
+        self.assertIs(observer.seen, request)
+        self.assertIn('stage=form-request result=observed', logs.getvalue())
+        self.assertIn('stage=form-response result=observed', logs.getvalue())
+        self.assertNotIn('private-marker', logs.getvalue())
+
+    def test_observed_request_is_correlated_to_exact_response(self):
+        for outcome in ('unrelated', 'response', 'challenge', 'redirect'):
+            with self.subTest(outcome=outcome):
+                self.clock = self.ns['time'] = Clock()
+                page = Page(FORM)
+                request = SimpleNamespace(method='POST', frame=page.main_frame,
+                    url='https://accounts.kakao.com/weblogin/authenticate?private-marker')
+
+                def submit():
+                    page.listeners['request'](SimpleNamespace(method='POST', frame=object(), url=request.url))
+                    page.listeners['request'](SimpleNamespace(method='POST', frame=page.main_frame,
+                        url='https://accounts.kakao.com.example.test/weblogin/authenticate'))
+                    page.listeners['request'](request)
+                    page.listeners['response'](SimpleNamespace(request=SimpleNamespace()))
+                    if outcome != 'unrelated':
+                        page.listeners['response'](SimpleNamespace(request=request))
+                    if outcome == 'challenge':
+                        page.transition('https://accounts.kakao.com/mfa/')
+                    if outcome == 'redirect':
+                        page.transition(AUTH)
+
+                page.submit.action = submit
+                if outcome == 'redirect':
+                    self.run_login(page)
+                else:
+                    self.assert_stops(page)
+                log = self.logs.getvalue()
+                self.assertEqual(log.count('stage=form-request result=observed'), 1)
+                expected = 'not-observed' if outcome == 'unrelated' else 'observed'
+                self.assertIn('stage=form-response result=' + expected, log)
+                result = {'challenge': 'human-challenge', 'redirect': 'left-login'}.get(outcome, 'unconfirmed')
+                self.assertIn('stage=post-submit-transition result=' + result, log)
+                self.assertNotIn('private-marker', log)
+                self.assertFalse(page.listeners)
+                self.assertEqual(page.submit.clicks, 1)
 
 
 if __name__ == '__main__':
