@@ -102,11 +102,20 @@ class Locator:
         return int('visible' in self.selector)
 
     def inner_text(self, **kwargs):
-        return 'verification code' if SCENARIO == 'login-challenge' else ''
+        needs_human = (SCENARIO == 'login-challenge'
+                       or (SCENARIO == 'login-post-recovery-challenge' and self.page.navigations == 2)
+                       or (SCENARIO == 'publisher-recovery-challenge' and self.page.navigations == 2))
+        return 'verification code' if needs_human else ''
+
+    def is_visible(self):
+        return self.selector == '#post-title-inp'
 
     def wait_for(self, **kwargs):
+        if self.selector == '#post-title-inp' and SCENARIO == 'publisher-recovery-drift':
+            self.page.location = 'https://other.example.test/manage/newpost/'
         if self.selector == '#post-title-inp' and SCENARIO in (
-                'login-editor-marker-missing', 'login-post-recovery-marker-missing'):
+                'login-editor-marker-missing', 'login-post-recovery-marker-missing',
+                'publisher-recovery-hidden-title'):
             raise RuntimeError(SECRET)
 
     def fill(self, value, **kwargs):
@@ -133,6 +142,7 @@ class Page:
         self.submitted = False
         self.probe = False
         self.login_clicks = 0
+        self.navigations = 0
 
     @property
     def url(self):
@@ -151,9 +161,23 @@ class Page:
             url = 'https://different.example.test/manage/newpost/?private-marker'
         if SCENARIO in ('login-custom-editor', 'login-post-recovery-custom') and url.startswith(ORIGIN):
             url = 'https://fixture-canonical.tistory.com/manage/newpost/?private-marker'
+        self.navigations += 1
+        if SCENARIO.startswith('publisher-recovery-') and '/manage/newpost' in url:
+            if self.navigations == 1 or SCENARIO == 'publisher-recovery-still-login':
+                url = 'https://accounts.kakao.com/login/'
+            elif SCENARIO.endswith(('-paired', '-unmapped', '-split-host')):
+                url = 'https://fixture-canonical.tistory.com/manage/newpost/'
+            elif SCENARIO == 'publisher-recovery-wrong-path':
+                url = ORIGIN + '/manage/posts/'
+            elif SCENARIO == 'publisher-recovery-timeout':
+                raise TimeoutError(SECRET)
         self.probe = url == POST
         self.location = url
-        return SimpleNamespace(status=403 if SCENARIO == 'login-editor-denied' else 200, url=url)
+        response_url = ORIGIN + '/manage/newpost/' if (SCENARIO == 'publisher-recovery-split-host'
+                                                       and self.navigations == 2) else url
+        return SimpleNamespace(status=403 if SCENARIO in ('login-editor-denied',
+                               'login-post-recovery-denied', 'publisher-recovery-denied') else 200,
+                               url=response_url)
 
     def submit(self):
         self.submitted = True
@@ -184,6 +208,9 @@ class Page:
             if SCENARIO == 'probe-error':
                 raise RuntimeError('fixture probe failure')
             return {'gapPersists': False}
+        if (SCENARIO == 'publisher-recovery-tinymce-drift'
+                and script.startswith("typeof tinymce !== 'undefined'")):
+            self.location = 'https://other.example.test/manage/newpost/'
         if 'ogCount:' in script and 'bodyLength:' in script:
             return {'title': ''}
         if "typeof insertContent === 'function'" in script:
@@ -316,9 +343,24 @@ def install():
     sync.TimeoutError = TimeoutError
     sys.modules.update({'playwright': playwright, 'playwright.sync_api': sync})
 
-    run, output = subprocess.run, builtins.print
+    run, output, file_open = subprocess.run, builtins.print, builtins.open
+
+    def open_fixture(path, *args, **kwargs):
+        if SCENARIO == 'login-unreadable-credential' and path == str(ROOT / 'synthetic.json'):
+            raise PermissionError(13, 'synthetic read failure', path)
+        return file_open(path, *args, **kwargs)
+
+    builtins.open = open_fixture
 
     def run_fake_worker(command, *args, **kwargs):
+        if SCENARIO.startswith('publisher-recovery-') and Path(command[1]).name == 'login.sh':
+            event('login_helper')
+            code = 1 if SCENARIO.endswith('-auth-failure') else 42
+            summary = ('로그인 실패' if code == 1 else
+                       '❌ 로그인 화면을 벗어났지만 티스토리 편집기 확인이 완료되지 않았습니다.')
+            if SCENARIO.endswith('-unknown-status'):
+                summary = 'unrelated helper exit'
+            return subprocess.CompletedProcess(command, code, summary + '\n', '')
         assert Path(command[1]).name == WORKER, command
         return run([command[0], __file__, *command[1:]], *args, **kwargs)
 

@@ -29,6 +29,8 @@ def load_recovery(proc):
                                     'TISTORY_LOGIN_SCRIPT': 'fixture.sh'}),
         subprocess=SimpleNamespace(run=run, TimeoutExpired=subprocess.TimeoutExpired),
         BLOG='blog.example.test', CDP_PORT='23456', re=re, sys=sys,
+        EDITOR_UNCONFIRMED_EXIT=42,
+        EDITOR_UNCONFIRMED_MESSAGE='❌ 로그인 화면을 벗어났지만 티스토리 편집기 확인이 완료되지 않았습니다.',
         CLOSURE_CONFIRMED=CLOSURE_CONFIRMED, CLOSURE_UNCONFIRMED=CLOSURE_UNCONFIRMED,
         log=lambda message: print(message, file=sys.stderr),
     )
@@ -61,7 +63,7 @@ class LoginRecoveryTests(unittest.TestCase):
                           f'Tistory login: stage=manage-screen result={outcome} elapsed_ms=12']
                 expected = stages + [closure]
                 result, logged = self.invoke(returncode, 'login summary\n', '\n'.join(expected))
-                self.assertEqual(result, (returncode == 0, 'login summary'))
+                self.assertEqual(result, ('verified' if returncode == 0 else 'failed', 'login summary'))
                 self.assertEqual(logged, expected)
 
     def test_stderr_fallback_never_copies_unrecognized_lines(self):
@@ -71,13 +73,13 @@ class LoginRecoveryTests(unittest.TestCase):
                    stage.replace('post-submit-transition', 'form-response'),
                    stage.replace('22', '２２'), stage.replace('22', '1234567890')]
         result, logged = self.invoke(1, '', '\n'.join(invalid + [stage, CLOSURE_UNCONFIRMED]))
-        self.assertEqual(result, (False, 'login helper wrote unrecognized stderr'))
+        self.assertEqual(result, ('failed', 'login helper wrote unrecognized stderr'))
         self.assertEqual(logged, [stage, CLOSURE_UNCONFIRMED])
 
     def test_no_summary_does_not_duplicate_recognized_lines(self):
         stage = 'Tistory login: stage=initial-login-state result=unconfirmed elapsed_ms=1'
         result, logged = self.invoke(1, '', stage + '\n')
-        self.assertEqual(result, (False, ''))
+        self.assertEqual(result, ('failed', ''))
         self.assertEqual(logged, [stage])
 
     def test_timeout_forwards_only_complete_allowlisted_stderr_lines(self):
@@ -94,17 +96,17 @@ class LoginRecoveryTests(unittest.TestCase):
                     output=stages[0] + '\n', stderr=captured,
                 )
                 result, logged = self.invoke_mock(error)
-                self.assertEqual(result, (False, 'login helper timed out'))
+                self.assertEqual(result, ('failed', 'login helper timed out'))
                 self.assertEqual(logged, stages)
 
     def test_timeout_without_stderr_ignores_partial_stdout(self):
         error = subprocess.TimeoutExpired(['bash', 'fixture.sh', '--cred-file', 'fixture.cred'],
                                           180, output=b'fixture summary\n')
         result, logged = self.invoke_mock(error)
-        self.assertEqual(result, (False, 'login helper timed out'))
+        self.assertEqual(result, ('failed', 'login helper timed out'))
         self.assertEqual(logged, [])
 
     def test_other_helper_exception_has_fixed_diagnostic(self):
         result, logged = self.invoke_mock(OSError('could not open fixture.cred'))
-        self.assertEqual(result, (False, 'login helper execution failed'))
+        self.assertEqual(result, ('failed', 'login helper execution failed'))
         self.assertEqual(logged, [])

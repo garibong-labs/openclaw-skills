@@ -223,6 +223,9 @@ sys.path.insert(0, sys.argv[13])
 from cdp_preflight import connect_preflight
 from cdp_owned_tab_cleanup import CLOSURE_CONFIRMED, CLOSURE_UNCONFIRMED, owned_page
 from title_spacing import normalize_title_spacing
+from tistory_editor_access import (EDITOR_UNCONFIRMED_EXIT, EDITOR_UNCONFIRMED_MESSAGE,
+                                   canonical_editor_host, has_human_challenge,
+                                   matches_editor_navigation)
 CDP_CONNECT_TIMEOUT_MS = int(sys.argv[14])
 NEWPOST_URL = f"https://{BLOG}/manage/newpost/?type=post" if BLOG else "https://www.tistory.com/manage/newpost/?type=post"
 POSTS_URL = f"https://{BLOG}/manage/posts/" if BLOG else "https://www.tistory.com/manage/posts/"
@@ -997,9 +1000,9 @@ def run_login_recovery():
     cred = (os.environ.get('TISTORY_LOGIN_CRED_FILE') or os.environ.get('TISTORY_CRED_FILE') or '').strip()
     login_script = os.environ.get('TISTORY_LOGIN_SCRIPT', '').strip()
     if not cred:
-        return False, 'missing TISTORY_LOGIN_CRED_FILE or TISTORY_CRED_FILE'
+        return 'failed', 'missing TISTORY_LOGIN_CRED_FILE or TISTORY_CRED_FILE'
     if not login_script:
-        return False, 'missing TISTORY_LOGIN_SCRIPT'
+        return 'failed', 'missing TISTORY_LOGIN_SCRIPT'
     # Forward only fixed login.sh stage/result pairs, not raw stderr from
     # Playwright, Python, or a caller-supplied login helper.
     stage_line = re.compile(
@@ -1033,11 +1036,15 @@ def run_login_recovery():
                 log(message)
             elif message.strip():
                 unrecognized_stderr = True
-        ok = proc.returncode == 0
-        detail = proc.stdout.strip()[:800]
+        summary = proc.stdout.strip()
+        if (BLOG and proc.returncode == EDITOR_UNCONFIRMED_EXIT
+                and summary.splitlines()[-1:] == [EDITOR_UNCONFIRMED_MESSAGE]):
+            return 'editor-unconfirmed', EDITOR_UNCONFIRMED_MESSAGE
+        outcome = 'verified' if proc.returncode == 0 else 'failed'
+        detail = summary[:800]
         if not detail and unrecognized_stderr:
             detail = 'login helper wrote unrecognized stderr'
-        return ok, detail
+        return outcome, detail
     except subprocess.TimeoutExpired as error:
         stderr = error.stderr
         if isinstance(stderr, bytes):
@@ -1049,9 +1056,15 @@ def run_login_recovery():
                 message = message.removesuffix('\r')
                 if stage_line.fullmatch(message):
                     log(message)
-        return False, 'login helper timed out'
+        return 'failed', 'login helper timed out'
     except Exception:
-        return False, 'login helper execution failed'
+        return 'failed', 'login helper execution failed'
+
+
+def recovered_editor_matches(page, response, blog, canonical):
+    return (bool(blog) and matches_editor_navigation(response, page.url, blog, canonical)
+            and 200 <= response.status < 300 and not has_human_challenge(page)
+            and matches_editor_navigation(response, page.url, blog, canonical))
 
 
 def get_editor_state(page):
@@ -2036,13 +2049,28 @@ with sync_playwright() as p, ExitStack() as tabs, report_failure_before_cleanup(
         fail(f"Step 1 newpost goto failed: {type(e).__name__}: {e}")
 
     # 로그인 세션 확인
+    needs_editor_recheck = False
     _login_domains = ["auth/login", "accounts.kakao.com", "logins.daum.net", "kauth.kakao.com"]
     if any(x in page.url for x in _login_domains):
         log(f"  ⚠️ login redirect detected: {page.url}")
         write_debug_artifacts(page, 'step1-login-redirect')
-        login_ok, login_detail = run_login_recovery()
-        log(f"  - login recovery attempted: ok={login_ok}, detail={login_detail}")
-        if login_ok:
+        login_outcome, login_detail = run_login_recovery()
+        needs_editor_recheck = login_outcome == 'editor-unconfirmed'
+        log(f"  - login recovery attempted: outcome={login_outcome}, detail={login_detail}")
+        if needs_editor_recheck:
+            editor_blog = BLOG.strip().lower()
+            canonical = canonical_editor_host(editor_blog, os.environ.get('TISTORY_EDITOR_HOST_PAIR', ''))
+            try:
+                resp = page.goto(NEWPOST_URL, wait_until='domcontentloaded', timeout=30000)
+                if not recovered_editor_matches(page, resp, editor_blog, canonical):
+                    raise RuntimeError
+                page.locator('#post-title-inp').wait_for(state='visible', timeout=25000)
+                if not recovered_editor_matches(page, resp, editor_blog, canonical):
+                    raise RuntimeError
+            except Exception:
+                fail('publish/recovered-editor-unconfirmed')
+            log('  - recovery editor recheck: navigation and title verified')
+        elif login_outcome == 'verified':
             try:
                 resp = page.goto(NEWPOST_URL, wait_until="domcontentloaded", timeout=30000)
                 status = None
@@ -2069,6 +2097,15 @@ with sync_playwright() as p, ExitStack() as tabs, report_failure_before_cleanup(
         if ready:
             break
         time.sleep(2)
+    if needs_editor_recheck:
+        try:
+            editor_proven = (ready and recovered_editor_matches(page, resp, editor_blog, canonical)
+                             and page.locator('#post-title-inp').is_visible()
+                             and matches_editor_navigation(resp, page.url, editor_blog, canonical))
+        except Exception:
+            editor_proven = False
+        if not editor_proven:
+            fail('publish/recovered-editor-unconfirmed')
     if not ready:
         fail("tinymce not ready after 40s")
     # 에디터 초기화 검증

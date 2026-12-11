@@ -55,6 +55,9 @@ from urllib.parse import urlsplit
 
 sys.path.insert(0, sys.argv[4])
 from cdp_owned_tab_cleanup import owned_page
+from tistory_editor_access import (EDITOR_UNCONFIRMED_EXIT, EDITOR_UNCONFIRMED_MESSAGE,
+                                   canonical_editor_host, has_human_challenge,
+                                   matches_editor_navigation, secure_host)
 
 
 class LoginStopped(Exception):
@@ -71,17 +74,6 @@ def login_diagnostic(stage, result, started):
           file=sys.stderr, flush=True)
 
 
-def secure_host(url):
-    try:
-        parts = urlsplit(url)
-        if (parts.scheme == 'https' and parts.username is None and parts.password is None
-                and parts.port in (None, 443)):
-            return parts.hostname
-    except ValueError:
-        pass
-    return None
-
-
 def is_login_page(url, blog):
     host = secure_host(url)
     if host in ('accounts.kakao.com', 'kauth.kakao.com', 'logins.daum.net'):
@@ -93,20 +85,7 @@ def is_login_page(url, blog):
 
 
 def guard_human_challenge(page):
-    # 표시된 인증 요구만 검사하며 본문/URL/예외 원문은 출력하지 않는다.
-    path = urlsplit(page.url).path.lower()
-    challenge = page.locator(
-        'iframe[src*="captcha" i], iframe[title*="challenge" i], '
-        'iframe[title*="recaptcha" i], input[autocomplete="one-time-code"], '
-        'input[name*="otp" i], input[name*="captcha" i], '
-        '[id*="captcha" i], [class*="captcha" i]')
-    text = page.locator('body').inner_text(timeout=2000)
-    if (any(challenge.nth(i).is_visible() for i in range(challenge.count()))
-            or re.search(r'/(?:captcha|challenge|two[-_]?step|2fa|mfa|verify)(?:/|$)', path)
-            or re.search(r'captcha|2단계\s*인증|추가\s*인증|본인\s*인증|'
-                         r'인증\s*번호|보안\s*문자|로봇이\s*아닙|'
-                         r'two[- ](?:step|factor)|verification\s*code|verify\s+you\s+are\s+human',
-                         text, re.I)):
+    if has_human_challenge(page):
         raise HumanChallenge('사용자 인증이 필요합니다. 브라우저에서 직접 인증 후 다시 실행하세요.')
 
 
@@ -277,38 +256,17 @@ def complete_kakao_login(page, kakao_id, kakao_pw, blog):
     submit_password_form(page, blog)
 
 
-def canonical_editor_host(blog, configured_pair):
-    # Bind the override to exactly one configured custom blog. Neither the
-    # redirect nor membership in the shared tistory.com domain proves identity.
-    alias, separator, canonical = configured_pair.strip().lower().partition('=')
-    if (separator and blog and alias == blog and blog != 'tistory.com'
-            and not blog.endswith('.tistory.com')
-            and re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.tistory\.com', canonical)):
-        return canonical
-    return None
-
-
-def is_manage_editor(url, blog, canonical=None):
-    host = secure_host(url)
-    matches_host = bool(host and host in (blog, canonical)) if blog else bool(host and (
-        host == 'tistory.com' or host.endswith('.tistory.com')))
-    return matches_host and urlsplit(url).path.rstrip('/') == '/manage/newpost'
-
-
 def verify_manage_editor(page, response, blog, canonical=None):
     started = time.monotonic()
     try:
         guard_human_challenge(page)
-        if (response is None or not 200 <= response.status < 300
-                or not is_manage_editor(response.url, blog, canonical)
-                or not is_manage_editor(page.url, blog, canonical)
-                or secure_host(response.url) != secure_host(page.url)):
+        if (not matches_editor_navigation(response, page.url, blog, canonical)
+                or not 200 <= response.status < 300):
             raise LoginStopped('티스토리 관리 화면 접근을 확인하지 못했습니다.')
         # The current publisher uses this exact title control in the editor.
         page.locator('#post-title-inp').wait_for(state='visible', timeout=25000)
         guard_human_challenge(page)
-        if (not is_manage_editor(page.url, blog, canonical)
-                or secure_host(response.url) != secure_host(page.url)):
+        if not matches_editor_navigation(response, page.url, blog, canonical):
             raise LoginStopped('티스토리 관리 화면 접근을 확인하지 못했습니다.')
     except LoginStopped:
         login_diagnostic('manage-screen', 'unconfirmed', started)
@@ -341,8 +299,12 @@ CDP_URL = f"http://127.0.0.1:{CDP_PORT}"
 TARGET_URL = f"https://{BLOG}/manage/newpost/?type=post" if BLOG else "https://www.tistory.com/manage/newpost/?type=post"
 CANONICAL_EDITOR_HOST = canonical_editor_host(BLOG, os.environ.get('TISTORY_EDITOR_HOST_PAIR', ''))
 
-with open(CRED_FILE) as f:
-    content = f.read()
+try:
+    with open(CRED_FILE) as f:
+        content = f.read()
+except (OSError, UnicodeError):
+    print('❌ 자격증명 파일을 읽을 수 없음', flush=True)
+    sys.exit(1)
 # Support both JSON and YAML-like (key: value) format
 kakao_id = ""
 kakao_pw = ""
@@ -399,7 +361,18 @@ with sync_playwright() as p, ExitStack() as tabs:
         except Exception:
             login_diagnostic('manage-screen', 'unconfirmed', started)
             raise
-        verify_manage_editor(page, response, BLOG, CANONICAL_EDITOR_HOST)
+        try:
+            verify_manage_editor(page, response, BLOG, CANONICAL_EDITOR_HOST)
+        except HumanChallenge:
+            raise
+        except LoginStopped:
+            # Only a completed login flow on an explicitly bound editor route
+            # can request a fresh proof. Redirects to other hosts are not proof.
+            if not BLOG or not matches_editor_navigation(response, page.url, BLOG, CANONICAL_EDITOR_HOST):
+                raise
+            guard_human_challenge(page)
+            print(EDITOR_UNCONFIRMED_MESSAGE, flush=True)
+            sys.exit(EDITOR_UNCONFIRMED_EXIT)
     except LoginStopped as exc:
         print(f"❌ {exc}", flush=True)
         sys.exit(1)

@@ -64,6 +64,8 @@ class ScriptWiringTests(unittest.TestCase):
                 'TAB_TEST_SCENARIO': scenario,
                 'ALLOW_DIRECT_TISTORY_PUBLISH': '1',
             }
+            if scenario.startswith('publisher-recovery-'):
+                env['TISTORY_LOGIN_CRED_FILE'] = str(root / 'synthetic.json')
             env.update(proxy_env or {})
             if editor_pair is not None:
                 env['TISTORY_EDITOR_HOST_PAIR'] = editor_pair.format(blog=blog)
@@ -104,7 +106,8 @@ class ScriptWiringTests(unittest.TestCase):
         for scenario, status, message in (
                 ('already-login', 0, '이미 로그인됨'),
                 ('login-challenge', 1, '사용자 인증이 필요합니다'),
-                ('login-form-error', 1, '로그인 자동화를 완료하지 못했습니다')):
+                ('login-form-error', 1, '로그인 자동화를 완료하지 못했습니다'),
+                ('login-post-recovery-challenge', 1, '사용자 인증이 필요합니다')):
             with self.subTest(scenario=scenario):
                 proc = self.invoke('login.sh', scenario)
                 self.assertEqual(proc.returncode, status, proc.stderr)
@@ -121,6 +124,14 @@ class ScriptWiringTests(unittest.TestCase):
         self.assertNotIn('synthetic.json', proc.stdout + proc.stderr)
         self.assertFalse(self.events)
 
+    def test_login_unreadable_credential_is_redacted_before_driver_start(self):
+        proc = self.invoke('login.sh', 'login-unreadable-credential')
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn('자격증명 파일을 읽을 수 없음', proc.stdout)
+        self.assertNotIn('synthetic.json', proc.stdout + proc.stderr)
+        self.assertNotIn('synthetic read failure', proc.stdout + proc.stderr)
+        self.assertEqual(self.events, [['login_result', True]])
+
     def test_login_navigation_failure_is_redacted_and_still_closes_owned_tab(self):
         proc = self.invoke('login.sh', 'login-goto-error')
         self.assertEqual(proc.returncode, 1)
@@ -131,11 +142,12 @@ class ScriptWiringTests(unittest.TestCase):
     def test_login_requires_verified_editor_before_or_after_recovery(self):
         for scenario in ('login-editor-marker-missing', 'login-editor-denied',
                          'login-wrong-origin', 'login-post-recovery-marker-missing',
-                         'login-post-recovery-success'):
+                         'login-post-recovery-denied', 'login-post-recovery-success'):
             with self.subTest(scenario=scenario):
                 proc = self.invoke('login.sh', scenario)
                 success = scenario == 'login-post-recovery-success'
-                self.assertEqual(proc.returncode, 0 if success else 1, proc.stderr)
+                expected_code = 0 if success else (42 if scenario.startswith('login-post-recovery') else 1)
+                self.assertEqual(proc.returncode, expected_code, proc.stderr)
                 self.assertIn('stage=manage-screen result=' + ('verified' if success else 'unconfirmed'), proc.stderr)
                 self.assertEqual('로그인 성공' in proc.stdout, success)
                 self.assertNotIn('private-marker', proc.stdout + proc.stderr)
@@ -157,6 +169,31 @@ class ScriptWiringTests(unittest.TestCase):
                               ('verified' if success else 'unconfirmed'), proc.stderr)
                 self.assertNotIn('private-marker', proc.stdout + proc.stderr)
                 self.assert_owned_cleanup('owned-1')
+
+    def test_publisher_rechecks_only_known_post_auth_editor_unconfirmed_on_owned_tab(self):
+        pair = '{blog}=fixture-canonical.tistory.com'
+        for outcome, editor_pair, accepted, rechecked in (
+                ('verified', None, True, True), ('paired', pair, True, True),
+                ('unmapped', None, False, True), ('split-host', pair, False, True),
+                ('still-login', None, False, True), ('wrong-path', None, False, True),
+                ('denied', None, False, True), ('hidden-title', None, False, True),
+                ('drift', None, False, True), ('tinymce-drift', None, False, True),
+                ('challenge', None, False, True), ('timeout', None, False, True),
+                ('auth-failure', None, False, False), ('unknown-status', None, False, False)):
+            with self.subTest(outcome=outcome):
+                proc = self.invoke('publish-post.sh', f'publisher-recovery-{outcome}',
+                                   editor_pair=editor_pair)
+                self.assertEqual(proc.returncode, 0 if accepted else 1, proc.stderr)
+                self.assertEqual(self.matching('login_helper'), [[]])
+                editor_gotos = [(tab, url) for tab, url in self.matching('goto')
+                                if '/manage/newpost/' in url]
+                self.assertEqual([tab for tab, _ in editor_gotos], ['owned-1'] * (1 + rechecked))
+                self.assertEqual(bool(self.matching('submit')), accepted)
+                if not accepted:
+                    self.assertEqual(self.result[-1]['success'], False)
+                    if rechecked:
+                        self.assertEqual(self.result[-1]['error'], 'publish/recovered-editor-unconfirmed')
+                    self.assert_owned_cleanup('owned-1')
 
     def test_login_driver_exempts_only_its_cdp_endpoint(self):
         endpoint = '127.0.0.1:24680'

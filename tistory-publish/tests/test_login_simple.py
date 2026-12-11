@@ -167,8 +167,11 @@ class SimpleLoginTests(unittest.TestCase):
         tree = ast.parse(source)
         nodes = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef))]
         self.clock = Clock()
-        self.ns = {'time': self.clock, 're': re, 'urlsplit': urlsplit,
-                   'sys': sys, 'ExitStack': ExitStack}
+        with open(SCRIPT.with_name('tistory_editor_access.py')) as helper:
+            self.ns = {}
+            exec(compile(helper.read(), helper.name, 'exec'), self.ns)
+        self.ns.update({'time': self.clock, 're': re, 'urlsplit': urlsplit,
+                   'sys': sys, 'ExitStack': ExitStack})
         exec(compile(ast.Module(body=nodes, type_ignores=[]), str(SCRIPT), 'exec'), self.ns)
         self.stopped = self.ns['LoginStopped']
 
