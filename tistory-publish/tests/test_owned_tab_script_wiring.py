@@ -18,7 +18,7 @@ UNCONFIRMED = 'Run tab cleanup: closure unconfirmed'
 
 
 class ScriptWiringTests(unittest.TestCase):
-    def invoke(self, script, scenario, *, proxy_env=None, cdp_port='24680'):
+    def invoke(self, script, scenario, *, proxy_env=None, cdp_port='24680', editor_pair=None):
         with tempfile.TemporaryDirectory(prefix='tistory-tab-fixture-') as tmp:
             root = Path(tmp)
             blog = 'fixture-' + uuid4().hex + '.example.test'
@@ -64,6 +64,8 @@ class ScriptWiringTests(unittest.TestCase):
                 'ALLOW_DIRECT_TISTORY_PUBLISH': '1',
             }
             env.update(proxy_env or {})
+            if editor_pair is not None:
+                env['TISTORY_EDITOR_HOST_PAIR'] = editor_pair.format(blog=blog)
             proc = subprocess.run(['/bin/bash', str(SCRIPTS / script), *args], env=env,
                                   cwd=tmp, text=True, encoding='utf-8', capture_output=True,
                                   timeout=15)
@@ -130,6 +132,22 @@ class ScriptWiringTests(unittest.TestCase):
                 self.assertEqual('로그인 성공' in proc.stdout, success)
                 self.assertNotIn('private-marker', proc.stdout + proc.stderr)
                 self.assertNotIn('이미 로그인됨', proc.stdout)
+                self.assert_owned_cleanup('owned-1')
+
+    def test_login_custom_editor_only_accepts_the_configured_pair(self):
+        for scenario, pair, success in (
+                ('login-custom-editor', '{blog}=fixture-canonical.tistory.com', True),
+                ('login-post-recovery-custom', '{blog}=fixture-canonical.tistory.com', True),
+                ('login-custom-editor', None, False),
+                ('login-custom-editor', 'different.example.test=fixture-canonical.tistory.com', False),
+                ('login-custom-editor', '{blog}=unrelated.tistory.com', False),
+                ('login-custom-editor', '{blog}=fixture-canonical.tistory.com.example.test', False)):
+            with self.subTest(scenario=scenario, pair=pair):
+                proc = self.invoke('login.sh', scenario, editor_pair=pair)
+                self.assertEqual(proc.returncode, 0 if success else 1, proc.stderr)
+                self.assertIn('stage=manage-screen result=' +
+                              ('verified' if success else 'unconfirmed'), proc.stderr)
+                self.assertNotIn('private-marker', proc.stdout + proc.stderr)
                 self.assert_owned_cleanup('owned-1')
 
     def test_login_driver_exempts_only_its_cdp_endpoint(self):

@@ -172,6 +172,7 @@ ALLOW_DIRECT_TISTORY_PUBLISH=1 bash scripts/publish-post.sh \
 | `TISTORY_CDP_PORT` | `--cdp-port` 기본값으로 사용 |
 | `TISTORY_LOGIN_SCRIPT` | 로그인 복구 스크립트 경로. 기본값은 `scripts/login.sh` |
 | `TISTORY_LOGIN_CRED_FILE` | 로그인 복구용 자격증명 파일. `login.sh`에서만 사용 |
+| `TISTORY_EDITOR_HOST_PAIR` | 커스텀 도메인의 로그인 검증용 명시적 매핑. 예: `blog.example.test=my-blog.tistory.com` |
 | `TISTORY_INLINE_IMAGE_FILES` | `:` 구분 이미지 파일 목록. 본문 이미지 marker에 업로드/배치 |
 | `REQUIRE_PUBLIC_IMAGE_FIGURES=N` | 공개 페이지 검증 시 image figure 최소 개수를 요구. 기본값 0, 콘텐츠 정책 opt-in |
 | `ALLOW_MISSING_IMAGES=1` | legacy 호환용. opt-in 이미지 정책 실패를 hard fail 대신 warning으로 낮춤 |
@@ -185,7 +186,7 @@ ALLOW_DIRECT_TISTORY_PUBLISH=1 bash scripts/publish-post.sh \
 `publish-post.sh`가 로그인 복구를 실행할 때는 현재 발행 대상의 `--blog`와 `--cdp-port`를 그대로 `login.sh`에 전달한다. `login.sh`도 `--cdp-port`를 직접 받으며, 인자가 없으면 `TISTORY_CDP_PORT` 값을 기본값으로 사용한다.
 `login.sh`는 1~65535 범위의 포트만 받는다. 선택한 로컬 CDP 주소만 해당 프로세스의 `NO_PROXY` 계열 예외에 추가하며, 기존 예외·외부 프록시와 공유 크롬의 설정은 바꾸지 않는다.
 
-로그인 종료 코드 `0`은 대상 블로그의 HTTPS `/manage/newpost` 2xx 응답, 최종 관리 경로, 화면의 제목 입력 컨트롤을 모두 확인했다는 뜻이다. 빈 `--blog`의 기본 티스토리 진입점은 티스토리 하위 도메인의 관리 편집기로 이동할 수 있다. 로그인 확인은 글 목록 조회·중복 검사·발행을 대신하지 않는다.
+로그인 종료 코드 `0`은 대상 블로그의 HTTPS `/manage/newpost` 2xx 응답, 최종 관리 경로, 화면의 제목 입력 컨트롤(최대 25초 대기)을 모두 확인했다는 뜻이다. 커스텀 도메인이 같은 블로그의 티스토리 편집기로 리디렉션하는 경우, 관리자가 확인한 정확한 두 호스트를 `TISTORY_EDITOR_HOST_PAIR=커스텀호스트=공식호스트`로 지정한다. 왼쪽이 현재 `--blog`와 정확히 일치할 때만 오른쪽 호스트를 추가 허용한다. 미설정 또는 잘못된 매핑은 기존 호스트 일치 검사를 유지한다. 빈 `--blog`의 기본 티스토리 진입점은 기존처럼 티스토리 하위 도메인의 관리 편집기로 이동할 수 있다. 로그인 확인은 글 목록 조회·중복 검사·발행을 대신하지 않는다.
 
 `Tistory login: stage=… result=… elapsed_ms=…` 진단은 stderr에 기록한다. `form-request`는 작업 탭의 메인 프레임에서 알려진 카카오 인증 경로로 나간 POST 관측, `form-response`는 그 요청과 연결된 응답 관측이다. `not-observed`는 지원하지 않는 경로 또는 관측 불가도 포함하며 실제 미전송이나 비밀번호 오류를 단정하지 않는다. `post-submit-transition`은 별도이며 추가 인증 요구가 보이면 사용자 인증에서 멈춘다. 진단에 URL·요청/응답 본문·쿠키·자격증명을 기록하지 않는다.
 

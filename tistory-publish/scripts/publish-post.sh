@@ -1000,6 +1000,19 @@ def run_login_recovery():
         return False, 'missing TISTORY_LOGIN_CRED_FILE or TISTORY_CRED_FILE'
     if not login_script:
         return False, 'missing TISTORY_LOGIN_SCRIPT'
+    # Forward only fixed login.sh stage/result pairs, not raw stderr from
+    # Playwright, Python, or a caller-supplied login helper.
+    stage_line = re.compile(
+        r'Tistory login: stage=(?:'
+        r'initial-navigation result=(?:login-required|unconfirmed)|'
+        r'kakao-entry result=(?:observed|unconfirmed)|'
+        r'(?:initial-login-state|simple-account-selection|post-selection-transition)'
+        r' result=(?:human-challenge|unconfirmed)|'
+        r'form-click result=(?:completed|unconfirmed)|'
+        r'form-(?:request|response) result=(?:observed|not-observed)|'
+        r'post-submit-transition result=(?:human-challenge|unconfirmed|left-login)|'
+        r'manage-screen result=(?:verified|unconfirmed)) elapsed_ms=[0-9]{1,9}'
+    )
     try:
         cmd = ['bash', login_script, '--cred-file', cred]
         if BLOG:
@@ -1011,19 +1024,6 @@ def run_login_recovery():
             text=True,
             capture_output=True,
             timeout=180,
-        )
-        # Forward only fixed login.sh stage/result pairs, not raw stderr from
-        # Playwright, Python, or a caller-supplied login helper.
-        stage_line = re.compile(
-            r'Tistory login: stage=(?:'
-            r'initial-navigation result=(?:login-required|unconfirmed)|'
-            r'kakao-entry result=(?:observed|unconfirmed)|'
-            r'(?:initial-login-state|simple-account-selection|post-selection-transition)'
-            r' result=(?:human-challenge|unconfirmed)|'
-            r'form-click result=(?:completed|unconfirmed)|'
-            r'form-(?:request|response) result=(?:observed|not-observed)|'
-            r'post-submit-transition result=(?:human-challenge|unconfirmed|left-login)|'
-            r'manage-screen result=(?:verified|unconfirmed)) elapsed_ms=[0-9]{1,9}'
         )
         unrecognized_stderr = False
         for message in proc.stderr.splitlines():
@@ -1038,8 +1038,20 @@ def run_login_recovery():
         if not detail and unrecognized_stderr:
             detail = 'login helper wrote unrecognized stderr'
         return ok, detail
-    except Exception as e:
-        return False, str(e)
+    except subprocess.TimeoutExpired as error:
+        stderr = error.stderr
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode('utf-8', errors='replace')
+        if isinstance(stderr, str):
+            # Partial capture is not evidence of cleanup. Only forward stages
+            # from lines with an observed LF (including CRLF) terminator.
+            for message in stderr.split('\n')[:-1]:
+                message = message.removesuffix('\r')
+                if stage_line.fullmatch(message):
+                    log(message)
+        return False, 'login helper timed out'
+    except Exception:
+        return False, 'login helper execution failed'
 
 
 def get_editor_state(page):

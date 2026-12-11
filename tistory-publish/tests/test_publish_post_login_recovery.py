@@ -23,11 +23,11 @@ def load_recovery(proc):
         tree = ast.parse(source)
     helper = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
                   and node.name == 'run_login_recovery')
-    run = Mock(return_value=proc)
+    run = Mock(return_value=proc, side_effect=proc if isinstance(proc, Exception) else None)
     namespace = dict(
         os=SimpleNamespace(environ={'TISTORY_LOGIN_CRED_FILE': 'fixture.cred',
                                     'TISTORY_LOGIN_SCRIPT': 'fixture.sh'}),
-        subprocess=SimpleNamespace(run=run),
+        subprocess=SimpleNamespace(run=run, TimeoutExpired=subprocess.TimeoutExpired),
         BLOG='blog.example.test', CDP_PORT='23456', re=re, sys=sys,
         CLOSURE_CONFIRMED=CLOSURE_CONFIRMED, CLOSURE_UNCONFIRMED=CLOSURE_UNCONFIRMED,
         log=lambda message: print(message, file=sys.stderr),
@@ -38,7 +38,10 @@ def load_recovery(proc):
 
 class LoginRecoveryTests(unittest.TestCase):
     def invoke(self, returncode, stdout, stderr):
-        recovery, run = load_recovery(subprocess.CompletedProcess([], returncode, stdout, stderr))
+        return self.invoke_mock(subprocess.CompletedProcess([], returncode, stdout, stderr))
+
+    def invoke_mock(self, proc):
+        recovery, run = load_recovery(proc)
         parent_stdout, parent_stderr = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(parent_stdout), contextlib.redirect_stderr(parent_stderr):
             result = recovery()
@@ -76,3 +79,32 @@ class LoginRecoveryTests(unittest.TestCase):
         result, logged = self.invoke(1, '', stage + '\n')
         self.assertEqual(result, (False, ''))
         self.assertEqual(logged, [stage])
+
+    def test_timeout_forwards_only_complete_allowlisted_stderr_lines(self):
+        stages = ['Tistory login: stage=form-click result=completed elapsed_ms=0',
+                  'Tistory login: stage=form-response result=not-observed elapsed_ms=412']
+        partial_stage = 'Tistory login: stage=manage-screen result=unconfirmed elapsed_ms=1'
+        stderr = (f'{stages[0]}\r\nfixture.cred\v{partial_stage}\n{CLOSURE_CONFIRMED}\n'
+                  f'{CLOSURE_UNCONFIRMED}\n{stages[1]}\n{partial_stage}')
+        byte_stderr = stderr.encode('ascii').replace(b'fixture.cred', b'fixture.cred\xff')
+        for captured in (stderr, byte_stderr):
+            with self.subTest(capture_type=type(captured)):
+                error = subprocess.TimeoutExpired(
+                    ['bash', 'fixture.sh', '--cred-file', 'fixture.cred'], 180,
+                    output=stages[0] + '\n', stderr=captured,
+                )
+                result, logged = self.invoke_mock(error)
+                self.assertEqual(result, (False, 'login helper timed out'))
+                self.assertEqual(logged, stages)
+
+    def test_timeout_without_stderr_ignores_partial_stdout(self):
+        error = subprocess.TimeoutExpired(['bash', 'fixture.sh', '--cred-file', 'fixture.cred'],
+                                          180, output=b'fixture summary\n')
+        result, logged = self.invoke_mock(error)
+        self.assertEqual(result, (False, 'login helper timed out'))
+        self.assertEqual(logged, [])
+
+    def test_other_helper_exception_has_fixed_diagnostic(self):
+        result, logged = self.invoke_mock(OSError('could not open fixture.cred'))
+        self.assertEqual(result, (False, 'login helper execution failed'))
+        self.assertEqual(logged, [])

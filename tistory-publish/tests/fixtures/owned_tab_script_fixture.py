@@ -149,6 +149,8 @@ class Page:
             url = 'https://accounts.kakao.com/login/'
         if SCENARIO == 'login-wrong-origin':
             url = 'https://different.example.test/manage/newpost/?private-marker'
+        if SCENARIO in ('login-custom-editor', 'login-post-recovery-custom') and url.startswith(ORIGIN):
+            url = 'https://fixture-canonical.tistory.com/manage/newpost/?private-marker'
         self.probe = url == POST
         self.location = url
         return SimpleNamespace(status=403 if SCENARIO == 'login-editor-denied' else 200, url=url)

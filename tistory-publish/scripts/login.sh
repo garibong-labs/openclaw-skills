@@ -275,25 +275,38 @@ def complete_kakao_login(page, kakao_id, kakao_pw, blog):
     submit_password_form(page, blog)
 
 
-def is_manage_editor(url, blog):
+def canonical_editor_host(blog, configured_pair):
+    # Bind the override to exactly one configured custom blog. Neither the
+    # redirect nor membership in the shared tistory.com domain proves identity.
+    alias, separator, canonical = configured_pair.strip().lower().partition('=')
+    if (separator and blog and alias == blog and blog != 'tistory.com'
+            and not blog.endswith('.tistory.com')
+            and re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.tistory\.com', canonical)):
+        return canonical
+    return None
+
+
+def is_manage_editor(url, blog, canonical=None):
     host = secure_host(url)
-    matches_host = host == blog if blog else bool(host and (
+    matches_host = bool(host and host in (blog, canonical)) if blog else bool(host and (
         host == 'tistory.com' or host.endswith('.tistory.com')))
     return matches_host and urlsplit(url).path.rstrip('/') == '/manage/newpost'
 
 
-def verify_manage_editor(page, response, blog):
+def verify_manage_editor(page, response, blog, canonical=None):
     started = time.monotonic()
     try:
         guard_human_challenge(page)
         if (response is None or not 200 <= response.status < 300
-                or not is_manage_editor(response.url, blog) or not is_manage_editor(page.url, blog)
+                or not is_manage_editor(response.url, blog, canonical)
+                or not is_manage_editor(page.url, blog, canonical)
                 or secure_host(response.url) != secure_host(page.url)):
             raise LoginStopped('티스토리 관리 화면 접근을 확인하지 못했습니다.')
         # The current publisher uses this exact title control in the editor.
-        page.locator('#post-title-inp').wait_for(state='visible', timeout=5000)
+        page.locator('#post-title-inp').wait_for(state='visible', timeout=25000)
         guard_human_challenge(page)
-        if not is_manage_editor(page.url, blog) or secure_host(response.url) != secure_host(page.url):
+        if (not is_manage_editor(page.url, blog, canonical)
+                or secure_host(response.url) != secure_host(page.url)):
             raise LoginStopped('티스토리 관리 화면 접근을 확인하지 못했습니다.')
     except LoginStopped:
         login_diagnostic('manage-screen', 'unconfirmed', started)
@@ -324,6 +337,7 @@ if BLOG and not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a
     sys.exit(1)
 CDP_URL = f"http://127.0.0.1:{CDP_PORT}"
 TARGET_URL = f"https://{BLOG}/manage/newpost/?type=post" if BLOG else "https://www.tistory.com/manage/newpost/?type=post"
+CANONICAL_EDITOR_HOST = canonical_editor_host(BLOG, os.environ.get('TISTORY_EDITOR_HOST_PAIR', ''))
 
 with open(CRED_FILE) as f:
     content = f.read()
@@ -361,7 +375,7 @@ with sync_playwright() as p, ExitStack() as tabs:
             login_diagnostic('initial-navigation', 'unconfirmed', started)
             raise
         if not is_login_page(page.url, BLOG):
-            verify_manage_editor(page, response, BLOG)
+            verify_manage_editor(page, response, BLOG, CANONICAL_EDITOR_HOST)
             print('✅ 이미 로그인됨', flush=True)
             sys.exit(0)
         login_diagnostic('initial-navigation', 'login-required', started)
@@ -383,7 +397,7 @@ with sync_playwright() as p, ExitStack() as tabs:
         except Exception:
             login_diagnostic('manage-screen', 'unconfirmed', started)
             raise
-        verify_manage_editor(page, response, BLOG)
+        verify_manage_editor(page, response, BLOG, CANONICAL_EDITOR_HOST)
     except LoginStopped as exc:
         print(f"❌ {exc}", flush=True)
         sys.exit(1)

@@ -553,8 +553,10 @@ class SimpleLoginTests(unittest.TestCase):
                 original_locator = page.locator
 
                 def wait_for(*, state, timeout):
-                    self.assertEqual((state, timeout), ('visible', 5000))
-                    self.clock.sleep(0.5)
+                    self.assertEqual(state, 'visible')
+                    self.assertGreaterEqual(timeout, 6000)
+                    self.assertLessEqual(timeout, 30000)
+                    self.clock.sleep(6)
                     if outcome == 'hidden-title':
                         raise RuntimeError('private-marker')
                     if outcome == 'redirect':
@@ -566,6 +568,7 @@ class SimpleLoginTests(unittest.TestCase):
                 verify = self.ns['verify_manage_editor']
                 if outcome == 'delayed-title':
                     verify(page, response, BLOG)
+                    self.assertEqual(self.clock.now, 6)
                 else:
                     with self.assertRaises(self.stopped) as error:
                         verify(page, response, BLOG)
