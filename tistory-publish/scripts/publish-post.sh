@@ -1012,14 +1012,31 @@ def run_login_recovery():
             capture_output=True,
             timeout=180,
         )
-        stderr_detail = []
+        # Forward only fixed login.sh stage/result pairs, not raw stderr from
+        # Playwright, Python, or a caller-supplied login helper.
+        stage_line = re.compile(
+            r'Tistory login: stage=(?:'
+            r'initial-navigation result=(?:login-required|unconfirmed)|'
+            r'kakao-entry result=(?:observed|unconfirmed)|'
+            r'(?:initial-login-state|simple-account-selection|post-selection-transition)'
+            r' result=(?:human-challenge|unconfirmed)|'
+            r'form-click result=(?:completed|unconfirmed)|'
+            r'form-(?:request|response) result=(?:observed|not-observed)|'
+            r'post-submit-transition result=(?:human-challenge|unconfirmed|left-login)|'
+            r'manage-screen result=(?:verified|unconfirmed)) elapsed_ms=[0-9]{1,9}'
+        )
+        unrecognized_stderr = False
         for message in proc.stderr.splitlines():
             if message in (CLOSURE_CONFIRMED, CLOSURE_UNCONFIRMED):
                 print(message, file=sys.stderr)
-            else:
-                stderr_detail.append(message)
+            elif stage_line.fullmatch(message):
+                log(message)
+            elif message.strip():
+                unrecognized_stderr = True
         ok = proc.returncode == 0
-        detail = (proc.stdout or '\n'.join(stderr_detail)).strip()[:800]
+        detail = proc.stdout.strip()[:800]
+        if not detail and unrecognized_stderr:
+            detail = 'login helper wrote unrecognized stderr'
         return ok, detail
     except Exception as e:
         return False, str(e)
