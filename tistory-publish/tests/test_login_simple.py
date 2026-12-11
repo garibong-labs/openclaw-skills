@@ -571,6 +571,29 @@ class SimpleLoginTests(unittest.TestCase):
                         verify(page, response, BLOG)
                     self.assertNotIn('private-marker', str(error.exception))
 
+    def test_json_auth_request_matches_only_the_exact_kakao_main_frame_post(self):
+        page = Page(FORM)
+        observer = self.ns['SubmitObservation'](page, self.clock.monotonic())
+        path = '/api/v2/login/authenticate.json'
+        base = 'https://accounts.kakao.com'
+        with redirect_stderr(StringIO()) as logs:
+            for method, url, frame in (
+                    ('POST', base + path + '.extra', page.main_frame),
+                    ('POST', base + '/api/v2/login/talk_tms_auth/poll.json', page.main_frame),
+                    ('GET', base + path, page.main_frame),
+                    ('POST', base + path, object()),
+                    ('POST', 'https://accounts.kakao.com.example.test' + path, page.main_frame)):
+                observer.on_request(SimpleNamespace(method=method, url=url, frame=frame))
+                self.assertIsNone(observer.seen)
+            request = SimpleNamespace(method='POST', url=base + path + '?private-marker',
+                                      frame=page.main_frame)
+            observer.on_request(request)
+            observer.on_response(SimpleNamespace(request=request))
+        self.assertIs(observer.seen, request)
+        self.assertIn('stage=form-request result=observed', logs.getvalue())
+        self.assertIn('stage=form-response result=observed', logs.getvalue())
+        self.assertNotIn('private-marker', logs.getvalue())
+
     def test_observed_request_is_correlated_to_exact_response(self):
         for outcome in ('unrelated', 'response', 'challenge', 'redirect'):
             with self.subTest(outcome=outcome):

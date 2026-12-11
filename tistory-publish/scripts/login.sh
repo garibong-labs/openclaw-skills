@@ -191,7 +191,8 @@ class SubmitObservation:
         if (self.seen is None and request.method == 'POST'
                 and secure_host(request.url) == 'accounts.kakao.com'
                 and urlsplit(request.url).path.rstrip('/') in (
-                    '/login', '/login/authenticate', '/weblogin/auth', '/weblogin/authenticate')):
+                    '/login', '/login/authenticate', '/weblogin/auth', '/weblogin/authenticate',
+                    '/api/v2/login/authenticate.json')):
             # Requests from an iframe or from a worker aren't the form submit.
             try:
                 matches = request.frame == self.page.main_frame
