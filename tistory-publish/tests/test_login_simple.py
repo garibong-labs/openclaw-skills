@@ -549,6 +549,23 @@ class SimpleLoginTests(unittest.TestCase):
             with self.subTest(url=url):
                 self.assertEqual(is_login(url, BLOG), expected)
 
+    def test_blog_normalization_does_not_silently_change_host_identity(self):
+        normalize = self.ns['normalize_blog_host']
+        self.assertEqual(normalize('  '), '')
+        self.assertEqual(normalize(' Blog.Example.TEST '), 'blog.example.test')
+        self.assertEqual(normalize('한글.example'), 'xn--bj0bj06e.example')
+        self.assertEqual(normalize('xn--fa-hia.example'), 'xn--fa-hia.example')
+        for malformed in ('https://한글.example', '한글.example:443', 'user@한글.example',
+                          '한글.example/path', '한글。example.test', '한글..example',
+                          '한글\\.example', '한글.example.', 'faß.example', 'ａｂｃ.example',
+                          'a' * 64 + '.example'):
+            with self.subTest(malformed=malformed):
+                self.assertIsNone(normalize(malformed))
+        canonical = self.ns['canonical_editor_host']
+        self.assertEqual(canonical('xn--bj0bj06e.example', '한글.example=editor.tistory.com'),
+                         'editor.tistory.com')
+        self.assertIsNone(canonical('fass.example', 'faß.example=editor.tistory.com'))
+
     def test_manage_editor_origin_and_path_boundaries(self):
         is_editor = self.ns['is_manage_editor']
         for blog, url, expected in (

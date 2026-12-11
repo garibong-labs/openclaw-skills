@@ -49,10 +49,24 @@ class LoginRecoveryTests(unittest.TestCase):
             result = recovery()
         run.assert_called_once_with(
             ['bash', 'fixture.sh', '--cred-file', 'fixture.cred', '--blog', 'blog.example.test',
-             '--cdp-port', '23456'], text=True, capture_output=True, timeout=180,
+             '--cdp-port', '23456'], text=True, capture_output=True, timeout=240,
         )
         self.assertEqual(parent_stdout.getvalue(), '')
         return result, parent_stderr.getvalue().splitlines()
+
+    def test_slow_helper_can_finish_without_retrying_under_the_bounded_budget(self):
+        helper_duration = 195  # Simulated CDP setup + login + editor proof + cleanup.
+        recovery, run = load_recovery(None)
+
+        def complete_or_timeout(command, *, timeout, **kwargs):
+            if timeout < helper_duration:
+                raise subprocess.TimeoutExpired(command, timeout)
+            return subprocess.CompletedProcess(command, 0, 'login verified', '')
+
+        run.side_effect = complete_or_timeout
+        self.assertEqual(recovery(), ('verified', 'login verified'))
+        run.assert_called_once()
+        self.assertEqual(run.call_args.kwargs['timeout'], 240)
 
     def test_diagnostics_and_cleanup_survive_a_normal_summary(self):
         for returncode, outcome, closure in ((0, 'verified', CLOSURE_CONFIRMED),
@@ -92,7 +106,7 @@ class LoginRecoveryTests(unittest.TestCase):
         for captured in (stderr, byte_stderr):
             with self.subTest(capture_type=type(captured)):
                 error = subprocess.TimeoutExpired(
-                    ['bash', 'fixture.sh', '--cred-file', 'fixture.cred'], 180,
+                    ['bash', 'fixture.sh', '--cred-file', 'fixture.cred'], 240,
                     output=stages[0] + '\n', stderr=captured,
                 )
                 result, logged = self.invoke_mock(error)

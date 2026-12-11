@@ -1,11 +1,37 @@
 """Shared proof rules for the Tistory editor; no browser or credential ownership."""
 
 import re
+from unicodedata import normalize
 from urllib.parse import urlsplit
 
 
 EDITOR_UNCONFIRMED_EXIT = 42
 EDITOR_UNCONFIRMED_MESSAGE = '❌ 로그인 화면을 벗어났지만 티스토리 편집기 확인이 완료되지 않았습니다.'
+
+
+def normalize_blog_host(value):
+    """Return the ASCII DNS name, '' for default, or None for invalid input."""
+    host = normalize('NFC', value.strip().lower())
+    if not host:
+        return ''
+    labels = host.split('.')
+    if len(labels) < 2:
+        return None
+    ascii_labels = []
+    for label in labels:
+        try:
+            encoded = label.encode('idna').decode('ascii')
+            # IDNA2003 can silently map an input to a different name (e.g.
+            # ß to ss). Require an explicit A-label for lossy Unicode cases.
+            if not label.isascii() and encoded.encode('ascii').decode('idna') != label:
+                return None
+        except UnicodeError:
+            return None
+        if not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', encoded):
+            return None
+        ascii_labels.append(encoded)
+    result = '.'.join(ascii_labels)
+    return result if len(result) <= 253 else None
 
 
 def secure_host(url):
@@ -23,6 +49,7 @@ def canonical_editor_host(blog, configured_pair):
     # Bind the override to exactly one configured custom blog. Neither the
     # redirect nor membership in the shared tistory.com domain proves identity.
     alias, separator, canonical = configured_pair.strip().lower().partition('=')
+    alias = normalize_blog_host(alias)
     if (separator and blog and alias == blog and blog != 'tistory.com'
             and not blog.endswith('.tistory.com')
             and re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.tistory\.com', canonical)):

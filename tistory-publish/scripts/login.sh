@@ -48,7 +48,7 @@ if [[ ! -f "$CRED_FILE" ]]; then
   exit 1
 fi
 
-python3 - "$CDP_PORT" "$CRED_FILE" "$BLOG" "$SCRIPT_DIR" << 'PYTHON_SCRIPT'
+exec python3 - "$CDP_PORT" "$CRED_FILE" "$BLOG" "$SCRIPT_DIR" << 'PYTHON_SCRIPT'
 import sys, json, time, re, os
 from contextlib import ExitStack
 from urllib.parse import urlsplit
@@ -57,7 +57,7 @@ sys.path.insert(0, sys.argv[4])
 from cdp_owned_tab_cleanup import owned_page
 from tistory_editor_access import (EDITOR_UNCONFIRMED_EXIT, EDITOR_UNCONFIRMED_MESSAGE,
                                    canonical_editor_host, has_human_challenge,
-                                   matches_editor_navigation, secure_host)
+                                   matches_editor_navigation, normalize_blog_host, secure_host)
 
 
 class LoginStopped(Exception):
@@ -291,8 +291,8 @@ def exempt_local_cdp_from_proxy(port):
 
 CDP_PORT = sys.argv[1]
 CRED_FILE = sys.argv[2]
-BLOG = sys.argv[3].strip().lower()
-if BLOG and not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+', BLOG):
+BLOG = normalize_blog_host(sys.argv[3])
+if BLOG is None:
     print('❌ 블로그 호스트 이름을 확인하세요.', flush=True)
     sys.exit(1)
 CDP_URL = f"http://127.0.0.1:{CDP_PORT}"

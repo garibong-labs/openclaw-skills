@@ -207,7 +207,6 @@ ALLOW_MISSING_IMAGES = os.environ.get('ALLOW_MISSING_IMAGES', '').lower() in ('1
 RUN_TOKEN = os.environ.get('RUN_TOKEN', '').strip()
 
 CDP_PORT   = sys.argv[1]
-BLOG       = sys.argv[2]
 TITLE      = sys.argv[3]
 BODY_FILE  = sys.argv[4]
 CATEGORY   = sys.argv[5]
@@ -225,7 +224,11 @@ from cdp_owned_tab_cleanup import CLOSURE_CONFIRMED, CLOSURE_UNCONFIRMED, owned_
 from title_spacing import normalize_title_spacing
 from tistory_editor_access import (EDITOR_UNCONFIRMED_EXIT, EDITOR_UNCONFIRMED_MESSAGE,
                                    canonical_editor_host, has_human_challenge,
-                                   matches_editor_navigation)
+                                   matches_editor_navigation, normalize_blog_host)
+BLOG = normalize_blog_host(sys.argv[2])
+if BLOG is None:
+    print(json.dumps({"success": False, "error": "블로그 호스트 이름을 확인하세요."}), flush=True)
+    sys.exit(1)
 CDP_CONNECT_TIMEOUT_MS = int(sys.argv[14])
 NEWPOST_URL = f"https://{BLOG}/manage/newpost/?type=post" if BLOG else "https://www.tistory.com/manage/newpost/?type=post"
 POSTS_URL = f"https://{BLOG}/manage/posts/" if BLOG else "https://www.tistory.com/manage/posts/"
@@ -1026,7 +1029,9 @@ def run_login_recovery():
             cmd,
             text=True,
             capture_output=True,
-            timeout=180,
+            # Include CDP startup, editor proof and owned-tab cleanup without
+            # changing any per-stage wait or retrying the helper.
+            timeout=240,
         )
         unrecognized_stderr = False
         for message in proc.stderr.splitlines():
@@ -2058,7 +2063,7 @@ with sync_playwright() as p, ExitStack() as tabs, report_failure_before_cleanup(
         needs_editor_recheck = login_outcome == 'editor-unconfirmed'
         log(f"  - login recovery attempted: outcome={login_outcome}, detail={login_detail}")
         if needs_editor_recheck:
-            editor_blog = BLOG.strip().lower()
+            editor_blog = BLOG
             canonical = canonical_editor_host(editor_blog, os.environ.get('TISTORY_EDITOR_HOST_PAIR', ''))
             try:
                 resp = page.goto(NEWPOST_URL, wait_until='domcontentloaded', timeout=30000)

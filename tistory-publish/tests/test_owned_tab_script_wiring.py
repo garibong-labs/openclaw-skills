@@ -18,10 +18,12 @@ UNCONFIRMED = 'Run tab cleanup: closure unconfirmed'
 
 
 class ScriptWiringTests(unittest.TestCase):
-    def invoke(self, script, scenario, *, proxy_env=None, cdp_port='24680', editor_pair=None):
+    def invoke(self, script, scenario, *, proxy_env=None, cdp_port='24680', editor_pair=None, idn=False):
         with tempfile.TemporaryDirectory(prefix='tistory-tab-fixture-') as tmp:
             root = Path(tmp)
-            blog = 'fixture-' + uuid4().hex + '.example.test'
+            suffix = uuid4().hex + '.example.test'
+            blog_input = ('한글-' if idn else 'fixture-') + suffix
+            blog = blog_input.encode('idna').decode('ascii')
             lock = Path(f'/tmp/tistory-publish-{blog}.lock')
             self.addCleanup(lock.unlink, missing_ok=True)
             self.post = f'https://{blog}/123'
@@ -35,7 +37,7 @@ class ScriptWiringTests(unittest.TestCase):
             before = [{'id': 'user', 'type': 'page', 'url': preexisting_url,
                        'title': 'fixture-sensitive-metadata'}]
             (root / 'targets').write_text(json.dumps(before))
-            args = ['--blog', blog, '--cdp-port', cdp_port]
+            args = ['--blog', blog_input, '--cdp-port', cdp_port]
             if script == 'login.sh':
                 credential = root / 'synthetic.json'
                 if scenario != 'login-missing-credential':
@@ -68,7 +70,7 @@ class ScriptWiringTests(unittest.TestCase):
                 env['TISTORY_LOGIN_CRED_FILE'] = str(root / 'synthetic.json')
             env.update(proxy_env or {})
             if editor_pair is not None:
-                env['TISTORY_EDITOR_HOST_PAIR'] = editor_pair.format(blog=blog)
+                env['TISTORY_EDITOR_HOST_PAIR'] = editor_pair.format(blog=blog, unicode_blog=blog_input)
             proc = subprocess.run(['/bin/bash', str(SCRIPTS / script), *args], env=env,
                                   cwd=tmp, text=True, encoding='utf-8', capture_output=True,
                                   timeout=15)
@@ -169,6 +171,23 @@ class ScriptWiringTests(unittest.TestCase):
                               ('verified' if success else 'unconfirmed'), proc.stderr)
                 self.assertNotIn('private-marker', proc.stdout + proc.stderr)
                 self.assert_owned_cleanup('owned-1')
+
+    def test_idn_login_and_publisher_use_the_same_editor_host(self):
+        pair = '{unicode_blog}=fixture-canonical.tistory.com'
+        for script, scenario, editor_pair in (
+                ('login.sh', 'login-post-recovery-success', None),
+                ('login.sh', 'login-post-recovery-custom', pair),
+                ('publish-post.sh', 'publisher-recovery-verified', None),
+                ('publish-post.sh', 'publisher-recovery-paired', pair)):
+            with self.subTest(script=script, scenario=scenario):
+                proc = self.invoke(script, scenario, editor_pair=editor_pair, idn=True)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertTrue(self.matching('goto')[0][1].startswith('https://xn--'))
+                if script == 'publish-post.sh':
+                    self.assertEqual(self.matching('login_helper'), [[]])
+                    self.assert_owned_cleanup('owned-1', 'owned-2')
+                else:
+                    self.assert_owned_cleanup('owned-1')
 
     def test_publisher_rechecks_only_known_post_auth_editor_unconfirmed_on_owned_tab(self):
         pair = '{blog}=fixture-canonical.tistory.com'
