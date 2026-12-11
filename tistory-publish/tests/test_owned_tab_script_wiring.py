@@ -38,7 +38,8 @@ class ScriptWiringTests(unittest.TestCase):
             args = ['--blog', blog, '--cdp-port', cdp_port]
             if script == 'login.sh':
                 credential = root / 'synthetic.json'
-                credential.write_text('{"email":"synthetic@example.test","password":"synthetic-test"}')
+                if scenario != 'login-missing-credential':
+                    credential.write_text('{"email":"synthetic@example.test","password":"synthetic-test"}')
                 args += ['--cred-file', str(credential)]
             else:
                 body = root / 'body.html'
@@ -112,6 +113,13 @@ class ScriptWiringTests(unittest.TestCase):
                 self.assertEqual(self.matching('login_result'), [[True]])
                 self.assertLess(self.index('login_result'), self.index('close', 'owned-1'))
                 self.assert_owned_cleanup('owned-1')
+
+    def test_login_missing_credential_does_not_log_path_or_start_driver(self):
+        proc = self.invoke('login.sh', 'login-missing-credential')
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn('자격증명 파일 없음', proc.stdout)
+        self.assertNotIn('synthetic.json', proc.stdout + proc.stderr)
+        self.assertFalse(self.events)
 
     def test_login_navigation_failure_is_redacted_and_still_closes_owned_tab(self):
         proc = self.invoke('login.sh', 'login-goto-error')

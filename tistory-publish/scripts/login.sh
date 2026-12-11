@@ -44,7 +44,7 @@ if [[ -z "$CRED_FILE" ]]; then
 fi
 
 if [[ ! -f "$CRED_FILE" ]]; then
-  echo "❌ 자격증명 파일 없음: $CRED_FILE"
+  echo "❌ 자격증명 파일 없음"
   exit 1
 fi
 
@@ -86,8 +86,10 @@ def is_login_page(url, blog):
     host = secure_host(url)
     if host in ('accounts.kakao.com', 'kauth.kakao.com', 'logins.daum.net'):
         return True
-    return bool(host and (host == blog or host == 'tistory.com' or host.endswith('.tistory.com'))
-                and urlsplit(url).path.rstrip('/') == '/auth/login')
+    if not host or not (host == blog or host == 'tistory.com' or host.endswith('.tistory.com')):
+        return False
+    path = urlsplit(url).path
+    return path == '/auth/login' or path.startswith('/auth/login/')
 
 
 def guard_human_challenge(page):

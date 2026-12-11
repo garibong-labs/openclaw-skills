@@ -530,6 +530,22 @@ class SimpleLoginTests(unittest.TestCase):
         self.assertIn('stage=post-submit-transition result=unconfirmed', self.logs.getvalue())
         self.assertFalse(page.listeners)
 
+    def test_tistory_login_route_accepts_only_exact_path_or_child_segments(self):
+        is_login = self.ns['is_login_page']
+        for url, expected in (
+                (f'https://{BLOG}/auth/login', True),
+                ('https://www.tistory.com/auth/login/?next=editor', True),
+                ('https://fixture.tistory.com/auth/login/continue', True),
+                (f'https://{BLOG}/auth/login/continue?next=editor', True),
+                (f'https://{BLOG}/auth/login-other', False),
+                (f'https://{BLOG}/manage/newpost?next=/auth/login/continue', False),
+                ('https://fixture.tistory.com.example.test/auth/login/continue', False),
+                (f'http://{BLOG}/auth/login/continue', False),
+                (f'https://{BLOG}:444/auth/login/continue', False),
+                ('https://accounts.kakao.com/login/', True)):
+            with self.subTest(url=url):
+                self.assertEqual(is_login(url, BLOG), expected)
+
     def test_manage_editor_origin_and_path_boundaries(self):
         is_editor = self.ns['is_manage_editor']
         for blog, url, expected in (
