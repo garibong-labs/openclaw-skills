@@ -105,15 +105,21 @@ class Locator:
         return 'verification code' if SCENARIO == 'login-challenge' else ''
 
     def wait_for(self, **kwargs):
-        pass
+        if self.selector == '#post-title-inp' and SCENARIO in (
+                'login-editor-marker-missing', 'login-post-recovery-marker-missing'):
+            raise RuntimeError(SECRET)
 
     def fill(self, value, **kwargs):
-        assert SCENARIO == 'login-form-error' and value.startswith('synthetic')
-        raise RuntimeError(SECRET)
+        assert (SCENARIO == 'login-form-error' or SCENARIO.startswith('login-post-recovery')) and value.startswith('synthetic')
+        if SCENARIO == 'login-form-error':
+            raise RuntimeError(SECRET)
 
     def click(self, **kwargs):
         if self.selector == '#publish-btn':
             self.page.submit()
+        if SCENARIO.startswith('login-post-recovery') and self.selector.startswith('button[type="submit"]'):
+            self.page.login_clicks += 1
+            self.page.location = ORIGIN + '/manage/newpost/'
 
 
 class Page:
@@ -126,6 +132,7 @@ class Page:
         self.keyboard = SimpleNamespace(press=lambda key: event('key', key))
         self.submitted = False
         self.probe = False
+        self.login_clicks = 0
 
     @property
     def url(self):
@@ -138,11 +145,13 @@ class Page:
         event('goto', self.id, url)
         if SCENARIO == 'login-goto-error':
             raise RuntimeError('fixture navigation failure')
-        if SCENARIO == 'login-form-error':
+        if SCENARIO == 'login-form-error' or (SCENARIO.startswith('login-post-recovery') and not self.login_clicks):
             url = 'https://accounts.kakao.com/login/'
+        if SCENARIO == 'login-wrong-origin':
+            url = 'https://different.example.test/manage/newpost/?private-marker'
         self.probe = url == POST
         self.location = url
-        return SimpleNamespace(status=200)
+        return SimpleNamespace(status=403 if SCENARIO == 'login-editor-denied' else 200, url=url)
 
     def submit(self):
         self.submitted = True
@@ -317,7 +326,7 @@ def install():
             line = args[0]
             if isinstance(line, str) and line.startswith('{"success"'):
                 event('result', json.loads(line), kwargs.get('flush', False))
-            if isinstance(line, str) and ('이미 로그인됨' in line or line.startswith('❌')):
+            if isinstance(line, str) and ('이미 로그인됨' in line or line.startswith(('❌', '✅ 로그인 성공'))):
                 event('login_result', kwargs.get('flush', False))
 
     subprocess.run = run_fake_worker

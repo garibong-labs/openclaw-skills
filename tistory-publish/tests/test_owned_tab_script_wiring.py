@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from uuid import uuid4
 
 HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parent / 'scripts'
@@ -20,7 +21,7 @@ class ScriptWiringTests(unittest.TestCase):
     def invoke(self, script, scenario, *, proxy_env=None, cdp_port='24680'):
         with tempfile.TemporaryDirectory(prefix='tistory-tab-fixture-') as tmp:
             root = Path(tmp)
-            blog = root.name + '.example.test'
+            blog = 'fixture-' + uuid4().hex + '.example.test'
             lock = Path(f'/tmp/tistory-publish-{blog}.lock')
             self.addCleanup(lock.unlink, missing_ok=True)
             self.post = f'https://{blog}/123'
@@ -110,11 +111,26 @@ class ScriptWiringTests(unittest.TestCase):
                 self.assertLess(self.index('login_result'), self.index('close', 'owned-1'))
                 self.assert_owned_cleanup('owned-1')
 
-    def test_login_unhandled_navigation_exception_still_closes_owned_tab(self):
+    def test_login_navigation_failure_is_redacted_and_still_closes_owned_tab(self):
         proc = self.invoke('login.sh', 'login-goto-error')
         self.assertEqual(proc.returncode, 1)
-        self.assertIn('fixture navigation failure', proc.stderr)
+        self.assertNotIn('fixture navigation failure', proc.stderr)
+        self.assertIn('stage=initial-navigation result=unconfirmed', proc.stderr)
         self.assert_owned_cleanup('owned-1')
+
+    def test_login_requires_verified_editor_before_or_after_recovery(self):
+        for scenario in ('login-editor-marker-missing', 'login-editor-denied',
+                         'login-wrong-origin', 'login-post-recovery-marker-missing',
+                         'login-post-recovery-success'):
+            with self.subTest(scenario=scenario):
+                proc = self.invoke('login.sh', scenario)
+                success = scenario == 'login-post-recovery-success'
+                self.assertEqual(proc.returncode, 0 if success else 1, proc.stderr)
+                self.assertIn('stage=manage-screen result=' + ('verified' if success else 'unconfirmed'), proc.stderr)
+                self.assertEqual('로그인 성공' in proc.stdout, success)
+                self.assertNotIn('private-marker', proc.stdout + proc.stderr)
+                self.assertNotIn('이미 로그인됨', proc.stdout)
+                self.assert_owned_cleanup('owned-1')
 
     def test_login_driver_exempts_only_its_cdp_endpoint(self):
         endpoint = '127.0.0.1:24680'

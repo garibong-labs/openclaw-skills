@@ -185,6 +185,10 @@ ALLOW_DIRECT_TISTORY_PUBLISH=1 bash scripts/publish-post.sh \
 `publish-post.sh`가 로그인 복구를 실행할 때는 현재 발행 대상의 `--blog`와 `--cdp-port`를 그대로 `login.sh`에 전달한다. `login.sh`도 `--cdp-port`를 직접 받으며, 인자가 없으면 `TISTORY_CDP_PORT` 값을 기본값으로 사용한다.
 `login.sh`는 1~65535 범위의 포트만 받는다. 선택한 로컬 CDP 주소만 해당 프로세스의 `NO_PROXY` 계열 예외에 추가하며, 기존 예외·외부 프록시와 공유 크롬의 설정은 바꾸지 않는다.
 
+로그인 종료 코드 `0`은 대상 블로그의 HTTPS `/manage/newpost` 2xx 응답, 최종 관리 경로, 화면의 제목 입력 컨트롤을 모두 확인했다는 뜻이다. 빈 `--blog`의 기본 티스토리 진입점은 티스토리 하위 도메인의 관리 편집기로 이동할 수 있다. 로그인 확인은 글 목록 조회·중복 검사·발행을 대신하지 않는다.
+
+`Tistory login: stage=… result=… elapsed_ms=…` 진단은 stderr에 기록한다. `form-request`는 작업 탭의 메인 프레임에서 알려진 카카오 인증 경로로 나간 POST 관측, `form-response`는 그 요청과 연결된 응답 관측이다. `not-observed`는 지원하지 않는 경로 또는 관측 불가도 포함하며 실제 미전송이나 비밀번호 오류를 단정하지 않는다. `post-submit-transition`은 별도이며 추가 인증 요구가 보이면 사용자 인증에서 멈춘다. 진단에 URL·요청/응답 본문·쿠키·자격증명을 기록하지 않는다.
+
 ## 중복 발행 방지
 
 자동화 runner에서 `publish-post.sh` 실행이 `Command still running (session <id>, pid <pid>)` 형태로 background 처리되면 실패가 아닙니다. 같은 명령을 다시 실행하지 말고 해당 session의 최종 stdout/stderr를 회수해야 합니다.
