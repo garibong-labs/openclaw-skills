@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import signal
 import socket
 import subprocess
 import sys
@@ -39,6 +40,7 @@ def save_targets(value):
 
 
 def forbidden(*args, **kwargs):
+    event('forbidden')
     raise AssertionError('real network or unscoped close attempted by fixture')
 
 
@@ -87,7 +89,7 @@ class TabList:
                 except BlockingIOError:
                     held = True
         event('close', target_id, state, held)
-        if SCENARIO != 'ack-only':
+        if SCENARIO not in ('ack-only', 'publisher-recovery-ack-only'):
             save_targets([page for page in pages if page['id'] != target_id])
         return Response(b'Target is closing')
 
@@ -104,7 +106,9 @@ class Locator:
     def inner_text(self, **kwargs):
         needs_human = (SCENARIO == 'login-challenge'
                        or (SCENARIO == 'login-post-recovery-challenge' and self.page.navigations == 2)
-                       or (SCENARIO == 'publisher-recovery-challenge' and self.page.navigations == 2))
+                       or (SCENARIO == 'publisher-recovery-challenge' and self.page.id == 'owned-2'))
+        if self.page.login_clicks and SCENARIO == 'login-post-recovery-rejection':
+            return '비밀번호가 일치하지 않습니다. ' + SECRET
         return 'verification code' if needs_human else ''
 
     def is_visible(self):
@@ -115,7 +119,7 @@ class Locator:
             self.page.location = 'https://other.example.test/manage/newpost/'
         if self.selector == '#post-title-inp' and SCENARIO in (
                 'login-editor-marker-missing', 'login-post-recovery-marker-missing',
-                'publisher-recovery-hidden-title'):
+                'publisher-recovery-hidden-title', 'publisher-recovery-verified-hidden-title'):
             raise RuntimeError(SECRET)
 
     def fill(self, value, **kwargs):
@@ -128,7 +132,9 @@ class Locator:
             self.page.submit()
         if SCENARIO.startswith('login-post-recovery') and self.selector.startswith('button[type="submit"]'):
             self.page.login_clicks += 1
-            self.page.location = ORIGIN + '/manage/newpost/'
+            event('password_submit', self.page.id)
+            if SCENARIO != 'login-post-recovery-rejection':
+                self.page.location = ORIGIN + '/manage/newpost/'
 
 
 class Page:
@@ -151,6 +157,7 @@ class Page:
         return self.location
 
     def goto(self, url, **kwargs):
+        assert self.context.active
         assert url.startswith(ORIGIN + '/'), url
         event('goto', self.id, url)
         if SCENARIO == 'login-goto-error':
@@ -163,18 +170,23 @@ class Page:
             url = 'https://fixture-canonical.tistory.com/manage/newpost/?private-marker'
         self.navigations += 1
         if SCENARIO.startswith('publisher-recovery-') and '/manage/newpost' in url:
-            if self.navigations == 1 or SCENARIO == 'publisher-recovery-still-login':
-                url = 'https://accounts.kakao.com/login/'
+            self.dialog(SimpleNamespace(type='alert', message=SECRET,
+                                        accept=lambda: event('dialog_handled', self.id)))
+            if self.id == 'owned-1' or SCENARIO == 'publisher-recovery-still-login':
+                url = 'https://accounts.kakao.com/login/?' + SECRET
             elif SCENARIO.endswith(('-paired', '-unmapped', '-split-host')):
                 url = 'https://fixture-canonical.tistory.com/manage/newpost/'
             elif SCENARIO == 'publisher-recovery-wrong-path':
                 url = ORIGIN + '/manage/posts/'
             elif SCENARIO == 'publisher-recovery-timeout':
                 raise TimeoutError(SECRET)
+            elif SCENARIO == 'publisher-recovery-reentry-alarm':
+                event('reentry_deadline', signal.alarm(0))
+                signal.raise_signal(signal.SIGALRM)
         self.probe = url == POST
         self.location = url
         response_url = ORIGIN + '/manage/newpost/' if (SCENARIO == 'publisher-recovery-split-host'
-                                                       and self.navigations == 2) else url
+                                                       and self.id == 'owned-2') else url
         return SimpleNamespace(status=403 if SCENARIO in ('login-editor-denied',
                                'login-post-recovery-denied', 'publisher-recovery-denied') else 200,
                                url=response_url)
@@ -187,8 +199,10 @@ class Page:
     def title(self):
         return "Fixture editor"
 
-    def on(self, *args):
-        pass
+    def on(self, kind, callback):
+        if kind == 'dialog':
+            event('dialog', self.id)
+            self.dialog = callback
 
     def remove_listener(self, *args):
         pass
@@ -203,6 +217,9 @@ class Page:
         return False
 
     def evaluate(self, script, *args):
+        assert self.context.active
+        if SCENARIO == 'publisher-recovery-no-tinymce' and script.startswith("typeof tinymce"):
+            return False
         if self.probe:
             event('probe', self.id)
             if SCENARIO == 'probe-error':
@@ -244,7 +261,7 @@ class Page:
         if 'readyForNativeClick' in script:
             return {'readyForNativeClick': True}
         if 'strong a[href*=' in script:
-            if self.submitted or SCENARIO == 'duplicate':
+            if self.submitted or SCENARIO in ('duplicate', 'publisher-recovery-duplicate'):
                 return [{'href': POST, 'text': TITLE}]
             return []
         if "const links = document.querySelectorAll('a')" in script:
@@ -262,11 +279,16 @@ class Context:
 
     def __init__(self):
         self.pages = [Page(self, entry) for entry in targets()]
-        self.counter = 0
+        self.active = True
 
     def new_page(self):
-        self.counter += 1
-        entry = {'id': f'owned-{self.counter}', 'type': 'page', 'url': 'about:blank'}
+        assert self.active
+        counter = ROOT / 'counter'
+        number = (int(counter.read_text()) if counter.exists() else 0) + 1
+        counter.write_text(str(number))
+        if number == 2 and SCENARIO == 'publisher-recovery-new-page-error':
+            raise RuntimeError(SECRET)
+        entry = {'id': f'owned-{number}', 'type': 'page', 'url': 'about:blank'}
         save_targets(targets() + [entry])
         event('create', entry['id'])
         return Page(self, entry)
@@ -275,7 +297,9 @@ class Context:
         def send(command):
             assert command == 'Target.getTargetInfo'
             event('capture', page.id)
-            if SCENARIO == 'unknown-owner':
+            if (SCENARIO == 'unknown-owner'
+                    or SCENARIO == 'publisher-recovery-no-capture' and page.id == 'owned-1'
+                    or SCENARIO == 'publisher-recovery-new-no-capture' and page.id == 'owned-2'):
                 raise RuntimeError(SECRET)
             return {'targetInfo': {'targetId': page.id, 'type': 'page'}}
 
@@ -284,6 +308,8 @@ class Context:
 
 class Playwright:
     def __enter__(self):
+        event('driver_start')
+        self.context = None
         if SCENARIO == 'login-proxy':
             keys = ('no_proxy', 'NO_PROXY', 'npm_config_no_proxy', 'NPM_CONFIG_NO_PROXY',
                     'HTTP_PROXY', 'https_proxy', 'ALL_PROXY')
@@ -292,11 +318,22 @@ class Playwright:
         return self
 
     def __exit__(self, *args):
+        if self.context:
+            self.context.active = False
         event('disconnect')
+        if SCENARIO == 'publisher-recovery-disconnect-error':
+            raise RuntimeError(SECRET)
+        if SCENARIO == 'publisher-recovery-disconnect-timeout':
+            assert signal.getsignal(signal.SIGALRM) != signal.SIG_DFL
+            signal.raise_signal(signal.SIGALRM)
 
     def connect(self, url, **kwargs):
         assert url == f'http://127.0.0.1:{PORT}', url
-        return SimpleNamespace(contexts=[Context()], close=forbidden)
+        event('attach', kwargs.get('timeout'))
+        if SCENARIO == 'publisher-recovery-reattach-error' and (ROOT / 'counter').exists():
+            raise TimeoutError(SECRET)
+        self.context = Context()
+        return SimpleNamespace(contexts=[self.context], close=forbidden)
 
 
 def patch_mk_inputs():
@@ -355,12 +392,24 @@ def install():
     def run_fake_worker(command, *args, **kwargs):
         if SCENARIO.startswith('publisher-recovery-') and Path(command[1]).name == 'login.sh':
             event('login_helper')
+            if SCENARIO.startswith('publisher-recovery-nested-'):
+                env = dict(os.environ, TAB_TEST_SCENARIO='login-post-recovery-' + SCENARIO.split('-')[-1])
+                result = run(command, *args, env=env, **kwargs)
+                event('helper_done', result.returncode)
+                return result
+            if SCENARIO == 'publisher-recovery-helper-timeout':
+                raise subprocess.TimeoutExpired(command, kwargs['timeout'], output=SECRET)
+            if SCENARIO.startswith('publisher-recovery-verified'):
+                return subprocess.CompletedProcess(command, 0, SECRET, SECRET)
             code = 1 if SCENARIO.endswith('-auth-failure') else 42
             summary = ('로그인 실패' if code == 1 else
                        '❌ 로그인 화면을 벗어났지만 티스토리 편집기 확인이 완료되지 않았습니다.')
             if SCENARIO.endswith('-unknown-status'):
-                summary = 'unrelated helper exit'
+                summary = SECRET
             return subprocess.CompletedProcess(command, code, summary + '\n', '')
+        if Path(command[1]).name == 'cdp_preflight.py':
+            event('diagnose', kwargs['timeout'])
+            return subprocess.CompletedProcess(command, 0, b'', b'')
         assert Path(command[1]).name == WORKER, command
         return run([command[0], __file__, *command[1:]], *args, **kwargs)
 

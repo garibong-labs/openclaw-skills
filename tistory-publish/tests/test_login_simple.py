@@ -1,6 +1,6 @@
 """Offline AST tests: no credential files, Playwright import, CDP or network."""
 import ast
-from contextlib import ExitStack, redirect_stderr
+from contextlib import ExitStack, contextmanager, redirect_stderr
 from io import StringIO
 from html.parser import HTMLParser
 from pathlib import Path
@@ -171,7 +171,7 @@ class SimpleLoginTests(unittest.TestCase):
             self.ns = {}
             exec(compile(helper.read(), helper.name, 'exec'), self.ns)
         self.ns.update({'time': self.clock, 're': re, 'urlsplit': urlsplit,
-                   'sys': sys, 'ExitStack': ExitStack})
+                   'sys': sys, 'ExitStack': ExitStack, 'contextmanager': contextmanager})
         exec(compile(ast.Module(body=nodes, type_ignores=[]), str(SCRIPT), 'exec'), self.ns)
         self.stopped = self.ns['LoginStopped']
 
@@ -532,6 +532,43 @@ class SimpleLoginTests(unittest.TestCase):
         self.assertIn('stage=form-request result=not-observed', self.logs.getvalue())
         self.assertIn('stage=post-submit-transition result=unconfirmed', self.logs.getvalue())
         self.assertFalse(page.listeners)
+
+    def test_same_page_results_after_one_submit_are_redacted_even_with_http_200(self):
+        for text, expected in (
+                ('카카오계정 또는 비밀번호를 다시 확인해 주세요.', 'rejected'),
+                ('카카오계정과 비밀번호가 일치하지 않습니다.', 'rejected'),
+                ('Incorrect email or password', 'rejected'),
+                ('카카오톡으로 인증해 주세요.', 'human-challenge'),
+                ('비밀번호가 틀렸습니다. 추가 인증', 'human-challenge'),
+                ('Additional verification required', 'human-challenge'),
+                ('비밀번호 찾기', 'unconfirmed'), ('Unknown form error', 'unconfirmed'),
+                ('', 'unconfirmed')):
+            with self.subTest(text=text):
+                self.clock = self.ns['time'] = Clock()
+                page = Page(FORM)
+                request = SimpleNamespace(method='POST', frame=page.main_frame,
+                    url='https://accounts.kakao.com/login/authenticate?private-marker')
+
+                def submit():
+                    page.listeners['request'](request)
+                    page.listeners['response'](SimpleNamespace(request=request, status=200))
+                    self.clock.on_sleep = lambda now: setattr(
+                        page.body, 'text', f'{text} private-marker {EXPECTED} {PASSWORD}')
+
+                page.submit.action = submit
+                message = self.assert_stops(page)
+                logs = self.logs.getvalue()
+                self.assertIn('stage=form-response result=observed', logs)
+                self.assertEqual(logs.count('stage=post-submit-transition'), 1)
+                self.assertIn('stage=post-submit-transition result=' + expected + ' ', logs)
+                self.assertEqual(page.submit.clicks, 1)
+                self.assertEqual(page.password.fills, [PASSWORD])
+                self.assertFalse(page.listeners)
+                self.assertLess(self.clock.now, 15.3)
+                self.assertEqual(self.clock.now >= 15, expected == 'unconfirmed')
+                for marker in (text, 'private-marker', EXPECTED, PASSWORD, FORM):
+                    if marker:
+                        self.assertNotIn(marker, logs + message)
 
     def test_tistory_login_route_accepts_only_exact_path_or_child_segments(self):
         is_login = self.ns['is_login_page']

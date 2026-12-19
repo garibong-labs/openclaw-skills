@@ -91,7 +91,7 @@ bash scripts/publish.sh \
 | `--banner-alt` | | 배너 이미지 alt 텍스트 (기본: 제목 — 빈 alt로 업로드되지 않도록) |
 | `--blog` | | 블로그 도메인 (기본: tistory.com 첫 번째 블로그) |
 | `--cdp-port` | | OpenClaw Chrome CDP 포트 (기본: `TISTORY_CDP_PORT` 또는 스크립트 기본값) |
-| `--cdp-connect-timeout-ms` | | 실제 Playwright attach 제한: 기본 15000ms (`TISTORY_CDP_CONNECT_TIMEOUT_MS`), 허용 1000~60000ms. 성공 연결 재사용 |
+| `--cdp-connect-timeout-ms` | | 실제 Playwright attach 제한: 기본 15000ms (`TISTORY_CDP_CONNECT_TIMEOUT_MS`), 허용 1000~60000ms. 로그인 복구 후 재연결에도 적용 |
 | `--helper` | | tistory-publish.js 경로 (기본: scripts/ 내) |
 | `--private` | | 비공개 발행 |
 | `--seo-check` | | 발행 전 SEO 검사 모드: `off`(기본)/`warn`/`strict`. `strict`는 error 발견 시 발행 중단 |
@@ -159,7 +159,7 @@ bash scripts/login.sh \
 스크립트가 순서대로 처리:
 
 0. SEO 검사 (`--seo-check warn|strict` 지정 시, 발행 전 정적 검사)
-1. 새 글 페이지 열기
+1. 새 글 페이지 열기. 로그인 화면이면 잠금을 유지한 채 실행 탭 소멸 확인 → 발행기 Playwright 종료 → `login.sh` 1회 실행 → 성공 또는 명시된 블로그의 고정 안내와 종료 코드 `42` 확인 → 새 연결·새 탭에서 편집기 검증. 탭 소멸이나 연결 종료를 확인하지 못하면 로그인 도구를 호출하지 않음
 2. JS 헬퍼 함수 주입
 3. 카테고리 선택 (ARIA combobox → Playwright click)
 4. 제목 입력 (base64 디코딩으로 한글 처리)
@@ -170,7 +170,7 @@ bash scripts/login.sh \
 9. 태그 등록
 10. 발행 (공개/비공개)
 11. 현재 발행기와 레거시 발행기, 로그인은 직접 연 탭의 CDP target ID를 생성 직후 캡처. 정상 종료·`SystemExit`·예외에서 필요한 작업과 증거 기록을 마치고 정리. 관리 목록·gap 검사 탭은 각각 조회가 끝나면 정리하고, 재사용 탭과 공유 브라우저/context는 유지
-12. `cdp_owned_tab_cleanup.py` worker는 탭당 최대 5초. 캡처한 ID의 유일한 page 일치 확인 후 1회 닫기를 요청하고, 유효한 target 목록에서 소멸을 확인하면 종료 로그 기록. 검증 불가는 고정된 `Run tab cleanup: closure unconfirmed`로 기록하며 발행 결과·종료 코드·재시도 판단은 유지. 강제 종료나 CDP 전송 장애로 탭이 남을 수 있음
+12. `cdp_owned_tab_cleanup.py` worker는 탭당 최대 5초. 캡처한 ID의 유일한 page 일치 확인 후 1회 닫기를 요청하고, 유효한 target 목록에서 소멸을 확인하면 종료 로그 기록. 검증 불가는 고정된 `Run tab cleanup: closure unconfirmed`로 기록하며 로그인 도구 호출 직전 외에는 발행 결과·종료 코드·재시도 판단을 유지. 강제 종료나 CDP 전송 장애로 탭이 남을 수 있음
 
 ## 본문 HTML 작성 규칙
 

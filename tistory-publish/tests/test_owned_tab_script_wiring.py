@@ -68,6 +68,8 @@ class ScriptWiringTests(unittest.TestCase):
             }
             if scenario.startswith('publisher-recovery-'):
                 env['TISTORY_LOGIN_CRED_FILE'] = str(root / 'synthetic.json')
+                if scenario.startswith('publisher-recovery-nested-'):
+                    (root / 'synthetic.json').write_text('{"id":"synthetic-id","pw":"synthetic-value"}')
             env.update(proxy_env or {})
             if editor_pair is not None:
                 env['TISTORY_EDITOR_HOST_PAIR'] = editor_pair.format(blog=blog, unicode_blog=blog_input)
@@ -84,6 +86,8 @@ class ScriptWiringTests(unittest.TestCase):
             self.stderr = proc.stderr
             self.cleanup_lines = [line for line in proc.stderr.splitlines()
                                   if line.startswith('Run tab cleanup:')]
+            self.assertFalse(self.matching('forbidden'))
+            self.assertNotIn('fixture-sensitive-metadata', proc.stdout + proc.stderr)
             return proc
 
     def matching(self, kind):
@@ -102,7 +106,9 @@ class ScriptWiringTests(unittest.TestCase):
         for target in ids:
             self.assertLess(self.index('create', target), self.index('capture', target))
             self.assertLess(self.index('capture', target), self.index('goto', target))
-            self.assertLess(self.index('close', target), self.index('disconnect'))
+            disconnect = next(i for i, entry in enumerate(self.events)
+                              if i > self.index('create', target) and entry[0] == 'disconnect')
+            self.assertLess(self.index('close', target), disconnect)
 
     def test_login_already_authenticated_and_expected_errors(self):
         for scenario, status, message in (
@@ -185,11 +191,11 @@ class ScriptWiringTests(unittest.TestCase):
                 self.assertTrue(self.matching('goto')[0][1].startswith('https://xn--'))
                 if script == 'publish-post.sh':
                     self.assertEqual(self.matching('login_helper'), [[]])
-                    self.assert_owned_cleanup('owned-1', 'owned-2')
+                    self.assert_owned_cleanup('owned-1', 'owned-2', 'owned-3')
                 else:
                     self.assert_owned_cleanup('owned-1')
 
-    def test_publisher_rechecks_only_known_post_auth_editor_unconfirmed_on_owned_tab(self):
+    def test_publisher_rechecks_both_supported_results_on_new_owned_tab(self):
         pair = '{blog}=fixture-canonical.tistory.com'
         for outcome, editor_pair, accepted, rechecked in (
                 ('verified', None, True, True), ('paired', pair, True, True),
@@ -198,6 +204,9 @@ class ScriptWiringTests(unittest.TestCase):
                 ('denied', None, False, True), ('hidden-title', None, False, True),
                 ('drift', None, False, True), ('tinymce-drift', None, False, True),
                 ('challenge', None, False, True), ('timeout', None, False, True),
+                ('reentry-alarm', None, False, True),
+                ('verified-hidden-title', None, False, True), ('no-tinymce', None, False, True),
+                ('helper-timeout', None, False, False),
                 ('auth-failure', None, False, False), ('unknown-status', None, False, False)):
             with self.subTest(outcome=outcome):
                 proc = self.invoke('publish-post.sh', f'publisher-recovery-{outcome}',
@@ -206,13 +215,83 @@ class ScriptWiringTests(unittest.TestCase):
                 self.assertEqual(self.matching('login_helper'), [[]])
                 editor_gotos = [(tab, url) for tab, url in self.matching('goto')
                                 if '/manage/newpost/' in url]
-                self.assertEqual([tab for tab, _ in editor_gotos], ['owned-1'] * (1 + rechecked))
-                self.assertEqual(bool(self.matching('submit')), accepted)
+                editors = ['owned-1', 'owned-2'] if rechecked else ['owned-1']
+                self.assertEqual([tab for tab, _ in editor_gotos], editors)
+                self.assertEqual(self.matching('dialog_handled'), [[tab] for tab in editors])
+                self.assertEqual(self.matching('attach'), [[15000]] * len(editors))
+                if outcome == 'reentry-alarm':
+                    self.assertEqual(self.matching('reentry_deadline'), [[110]])
+                self.assertEqual(self.matching('submit'), [['owned-2']] if accepted else [])
+                self.assertLess(self.index('disconnect'), self.index('login_helper'))
+                self.assert_owned_cleanup(*(editors + (['owned-3'] if accepted else [])))
                 if not accepted:
                     self.assertEqual(self.result[-1]['success'], False)
                     if rechecked:
                         self.assertEqual(self.result[-1]['error'], 'publish/recovered-editor-unconfirmed')
-                    self.assert_owned_cleanup('owned-1')
+                    else:
+                        self.assertEqual(self.result[-1]['error'], 'publish/login-recovery-failed')
+
+    def test_nested_login_script_exclusively_owns_driver_until_helper_exits(self):
+        for outcome, code in [('success', 0), ('denied', 42), ('rejection', 1)]:
+            with self.subTest(outcome=outcome):
+                proc = self.invoke('publish-post.sh', 'publisher-recovery-nested-' + outcome,
+                                   proxy_env={'TISTORY_CDP_CONNECT_TIMEOUT_MS': '4321'})
+                accepted = code != 1
+                self.assertEqual(proc.returncode, 0 if accepted else 1, proc.stderr)
+                self.assertEqual(self.matching('helper_done'), [[code]])
+                self.assertEqual(self.matching('attach'), [[4321], [30000]] + ([[4321]] if accepted else []))
+                self.assertEqual(self.matching('password_submit'), [['owned-2']])
+                self.assertEqual(self.matching('submit'), [['owned-3']] if accepted else [])
+                timeline = [entry[0] for entry in self.events if entry[0] in (
+                    'driver_start', 'attach', 'dialog', 'disconnect', 'login_helper',
+                    'helper_done', 'password_submit', 'close', 'submit', 'result')]
+                self.assertEqual(timeline, [
+                    'driver_start', 'attach', 'dialog', 'close', 'disconnect', 'login_helper',
+                    'driver_start', 'attach', 'password_submit', 'close', 'disconnect', 'helper_done',
+                ] + (['driver_start', 'attach', 'dialog', 'close', 'submit', 'result', 'close',
+                      'disconnect'] if accepted else ['result']))
+                self.assertTrue(all(held for _, _, held in self.matching('close')))
+                self.assert_owned_cleanup(*['owned-' + str(i) for i in range(1, 5 if accepted else 3)])
+                if not accepted:
+                    self.assertIn('stage=post-submit-transition result=rejected', proc.stderr)
+
+    def test_failed_handoff_never_runs_helper_or_retries(self):
+        for outcome in ('no-capture', 'ack-only', 'disconnect-error', 'disconnect-timeout'):
+            with self.subTest(outcome=outcome):
+                proc = self.invoke('publish-post.sh', 'publisher-recovery-' + outcome)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertEqual(self.matching('login_helper'), [])
+                self.assertEqual(self.matching('submit'), [])
+                self.assertEqual(self.matching('attach'), [[15000]])
+                self.assertEqual(self.matching('disconnect'), [[]])
+                disconnected = outcome.startswith('disconnect-')
+                self.assertEqual(self.result[-1]['error'], 'publish/cdp-disconnect-failed'
+                                 if disconnected else 'publish/login-tab-cleanup-unconfirmed')
+                self.assertEqual(self.cleanup_lines, [CONFIRMED if disconnected else UNCONFIRMED])
+                self.assertEqual([row[0] for row in self.matching('close')],
+                                 [] if outcome == 'no-capture' else ['owned-1'])
+                self.assertEqual(self.after[:1], self.before)
+
+    def test_failed_fresh_attach_or_tab_and_duplicate_guard(self):
+        for outcome, error in [('reattach-error', 'publish/cdp-attach-failed'),
+                               ('new-page-error', 'publish/recovered-editor-unconfirmed'),
+                               ('new-no-capture', 'publish/recovered-editor-unconfirmed'),
+                               ('duplicate', 'duplicate preflight failed')]:
+            with self.subTest(outcome=outcome):
+                proc = self.invoke('publish-post.sh', 'publisher-recovery-' + outcome)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn(error, self.result[-1]['error'])
+                self.assertEqual(self.matching('attach'), [[15000], [15000]])
+                self.assertEqual(self.matching('disconnect'), [[], []])
+                self.assertEqual(self.matching('login_helper'), [[]])
+                self.assertEqual(self.matching('submit'), [])
+                self.assertEqual(self.matching('diagnose'), [[5]] if outcome == 'reattach-error' else [])
+                if outcome == 'duplicate':
+                    self.assert_owned_cleanup('owned-1', 'owned-2', 'owned-3')
+                else:
+                    self.assertEqual([row[0] for row in self.matching('close')], ['owned-1'])
+                    self.assertEqual(len(self.matching('goto')), 1)
+                    self.assertEqual(self.after[:1], self.before)
 
     def test_login_driver_exempts_only_its_cdp_endpoint(self):
         endpoint = '127.0.0.1:24680'

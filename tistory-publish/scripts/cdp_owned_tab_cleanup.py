@@ -6,6 +6,7 @@ import sys
 import time
 import urllib.request
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
 
@@ -123,13 +124,21 @@ def capture_page_target_id(page):
     return None
 
 
+@dataclass
+class OwnedTabStatus:
+    captured: bool = False
+    closed: bool = False
+
+
 @contextmanager
-def owned_page(context, port):
+def owned_page(context, port, *, ownership=None):
     """Capture only the page created here, then clean up on scope exit."""
     target_id = None
     try:
         page = context.new_page()
         target_id = capture_page_target_id(page)
+        if ownership is not None:
+            ownership.captured = target_id is not None
         yield page
     finally:
         status = 'unconfirmed'
@@ -138,6 +147,8 @@ def owned_page(context, port):
                 status = cleanup_owned_target(port, target_id)
         except BaseException:
             pass  # Cleanup is secondary to the outcome of the owning operation.
+        if ownership is not None:
+            ownership.closed = status == 'closed'
         try:
             print(CLOSURE_CONFIRMED if status == 'closed' else CLOSURE_UNCONFIRMED,
                   file=sys.stderr)

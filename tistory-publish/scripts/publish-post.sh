@@ -220,7 +220,7 @@ BANNER_ALT = sys.argv[12] if len(sys.argv) > 12 else ""
 
 sys.path.insert(0, sys.argv[13])
 from cdp_preflight import connect_preflight
-from cdp_owned_tab_cleanup import CLOSURE_CONFIRMED, CLOSURE_UNCONFIRMED, owned_page
+from cdp_owned_tab_cleanup import CLOSURE_CONFIRMED, CLOSURE_UNCONFIRMED, OwnedTabStatus, owned_page
 from title_spacing import normalize_title_spacing
 from tistory_editor_access import (EDITOR_UNCONFIRMED_EXIT, EDITOR_UNCONFIRMED_MESSAGE,
                                    canonical_editor_host, has_human_challenge,
@@ -987,12 +987,14 @@ def same_mk_review_date(a, b):
     pb = mk_review_date_prefix(b)
     return bool(pa and pb and pa == pb)
 
-def wait_tinymce(page, timeout_s=40):
+def wait_tinymce(page, timeout_s=40, *, fail_on_error=False):
     ready = False
     for _ in range(int(timeout_s / 2)):
         try:
             ready = page.evaluate("typeof tinymce !== 'undefined' && tinymce.activeEditor && tinymce.activeEditor.initialized")
         except Exception:
+            if fail_on_error:
+                raise
             ready = False
         if ready:
             return True
@@ -1016,7 +1018,7 @@ def run_login_recovery():
         r' result=(?:human-challenge|unconfirmed)|'
         r'form-click result=(?:completed|unconfirmed)|'
         r'form-(?:request|response) result=(?:observed|not-observed)|'
-        r'post-submit-transition result=(?:human-challenge|unconfirmed|left-login)|'
+        r'post-submit-transition result=(?:rejected|human-challenge|unconfirmed|left-login)|'
         r'manage-screen result=(?:verified|unconfirmed)) elapsed_ms=[0-9]{1,9}'
     )
     try:
@@ -1034,21 +1036,21 @@ def run_login_recovery():
             timeout=240,
         )
         unrecognized_stderr = False
-        for message in proc.stderr.splitlines():
+        for message in proc.stderr.split('\n'):
+            message = message.removesuffix('\r')
             if message in (CLOSURE_CONFIRMED, CLOSURE_UNCONFIRMED):
                 print(message, file=sys.stderr)
             elif stage_line.fullmatch(message):
                 log(message)
             elif message.strip():
                 unrecognized_stderr = True
-        summary = proc.stdout.strip()
+        # stdout is untrusted, even for a successful helper. Only the exact
+        # final marker can qualify exit 42 for a new editor proof.
         if (BLOG and proc.returncode == EDITOR_UNCONFIRMED_EXIT
-                and summary.splitlines()[-1:] == [EDITOR_UNCONFIRMED_MESSAGE]):
+                and proc.stdout.rstrip('\r\n').split('\n')[-1] == EDITOR_UNCONFIRMED_MESSAGE):
             return 'editor-unconfirmed', EDITOR_UNCONFIRMED_MESSAGE
         outcome = 'verified' if proc.returncode == 0 else 'failed'
-        detail = summary[:800]
-        if not detail and unrecognized_stderr:
-            detail = 'login helper wrote unrecognized stderr'
+        detail = 'login helper wrote unrecognized stderr' if unrecognized_stderr else ''
         return outcome, detail
     except subprocess.TimeoutExpired as error:
         stderr = error.stderr
@@ -1067,7 +1069,7 @@ def run_login_recovery():
 
 
 def recovered_editor_matches(page, response, blog, canonical):
-    return (bool(blog) and matches_editor_navigation(response, page.url, blog, canonical)
+    return (matches_editor_navigation(response, page.url, blog, canonical)
             and 200 <= response.status < 300 and not has_human_challenge(page)
             and matches_editor_navigation(response, page.url, blog, canonical))
 
@@ -1870,7 +1872,7 @@ def inspect_gap(page, post_url):
         }""")
 
 from playwright.sync_api import sync_playwright, TimeoutError as PwTimeout
-import fcntl, atexit
+import fcntl, atexit, signal
 
 # ── Publish lock ──────────────────────────────────────────────────────────
 # Prevents concurrent publish jobs on the same blog/CDP browser from
@@ -1996,9 +1998,9 @@ def handle_dialog(dialog):
         observe_daum_inline_dialog(dialog, daum_inline_delivery)
         return
     try:
-        payload = {"type": dialog.type, "message": dialog.message}
-        last_dialog_message = payload
-        log(f"  - browser dialog: {payload}")
+        if not opening_editor:
+            last_dialog_message = {"type": dialog.type, "message": dialog.message}
+            log(f"  - browser dialog: {last_dialog_message}")
         msg = (dialog.message or '').strip()
         if dialog.type == 'confirm' and '이어서 작성하시겠습니까?' in msg:
             dialog.dismiss()
@@ -2006,123 +2008,143 @@ def handle_dialog(dialog):
         else:
             dialog.accept()
             log("  - browser dialog action: accept")
-    except Exception as e:
-        log(f"  ⚠️ dialog handler failed: {e}")
+    except Exception:
+        log("  ⚠️ dialog handler failed")
 
-publish_lock.acquire()
 
-if mk_images.enabled:
-    mk_images.check_binding()
+@contextmanager
+def publisher_deadline(seconds):
+    # The synchronous driver start/stop, new_page and CDP session APIs have
+    # no timeout option. This script runs on the POSIX main thread.
+    expired = False
 
-with sync_playwright() as p, ExitStack() as tabs, report_failure_before_cleanup():
-    log('Preflight: Playwright CDP attach')
+    def interrupt(signum, frame):
+        nonlocal expired
+        expired = True
+        raise TimeoutError()
+
+    previous = signal.signal(signal.SIGALRM, interrupt)
     try:
+        signal.alarm(seconds)
+        yield
+        if expired:
+            raise TimeoutError()
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def disconnect_publisher(driver):
+    # Exiting sync_playwright stops our driver transport. Never close Chrome
+    # or a shared context. ExitStack consumes the callback even on failure.
+    try:
+        with publisher_deadline(5):
+            driver.close()
+        return True
+    except Exception:
+        log('publish/cdp-disconnect-failed')
+        return False
+
+
+def open_publisher_tab(driver, tabs, recovering=False):
+    log('Preflight: Playwright CDP reattach after login' if recovering else 'Preflight: Playwright CDP attach')
+    try:
+        with publisher_deadline(15):
+            p = driver.enter_context(sync_playwright())
         browser = connect_preflight(p.chromium, int(CDP_PORT), CDP_CONNECT_TIMEOUT_MS, log,
                                     playwright_timeout_error=PwTimeout)
-    except RuntimeError:
+    except Exception:
         fail('publish/cdp-attach-failed')
 
-    # 기존 탭을 닫거나 재사용하지 않고, 성공한 연결에서 실행 전용 탭을 만든다.
-    log("Step 1: 새 글 페이지 열기")
-    ctx0 = browser.contexts[0] if browser.contexts else browser.new_context()
-    # Register failure evidence above the page cleanup in the exit order.
-    page = tabs.enter_context(owned_page(ctx0, CDP_PORT))
-    page.on('dialog', handle_dialog)
-    log(f"  - target newpost url: {NEWPOST_URL}")
+    ownership = OwnedTabStatus()
     try:
-        resp = page.goto(NEWPOST_URL, wait_until="domcontentloaded", timeout=30000)
-        status = None
-        try:
-            status = resp.status if resp else None
-        except Exception:
-            status = None
-        title_now = ''
-        try:
-            title_now = page.title()
-        except Exception:
-            pass
-        log(f"  - after goto: url={page.url}, status={status}, title={title_now}")
-    except Exception as e:
-        title_now = ''
-        try:
-            title_now = page.title()
-        except Exception:
-            pass
-        log(f"  ❌ Step 1 goto exception: type={type(e).__name__}, error={e}")
-        log(f"  - page state on failure: url={getattr(page, 'url', None)}, title={title_now}")
-        write_debug_artifacts(page, 'step1-failed')
-        fail(f"Step 1 newpost goto failed: {type(e).__name__}: {e}")
-
-    # 로그인 세션 확인
-    needs_editor_recheck = False
-    _login_domains = ["auth/login", "accounts.kakao.com", "logins.daum.net", "kauth.kakao.com"]
-    if any(x in page.url for x in _login_domains):
-        log(f"  ⚠️ login redirect detected: {page.url}")
-        write_debug_artifacts(page, 'step1-login-redirect')
-        login_outcome, login_detail = run_login_recovery()
-        needs_editor_recheck = login_outcome == 'editor-unconfirmed'
-        log(f"  - login recovery attempted: outcome={login_outcome}, detail={login_detail}")
-        if needs_editor_recheck:
-            editor_blog = BLOG
-            canonical = canonical_editor_host(editor_blog, os.environ.get('TISTORY_EDITOR_HOST_PAIR', ''))
-            try:
-                resp = page.goto(NEWPOST_URL, wait_until='domcontentloaded', timeout=30000)
-                if not recovered_editor_matches(page, resp, editor_blog, canonical):
-                    raise RuntimeError
-                page.locator('#post-title-inp').wait_for(state='visible', timeout=25000)
-                if not recovered_editor_matches(page, resp, editor_blog, canonical):
-                    raise RuntimeError
-            except Exception:
+        with publisher_deadline(15):
+            ctx0 = browser.contexts[0] if browser.contexts else browser.new_context()
+            page = tabs.enter_context(owned_page(ctx0, CDP_PORT, ownership=ownership))
+            if recovering and not ownership.captured:
                 fail('publish/recovered-editor-unconfirmed')
-            log('  - recovery editor recheck: navigation and title verified')
-        elif login_outcome == 'verified':
-            try:
-                resp = page.goto(NEWPOST_URL, wait_until="domcontentloaded", timeout=30000)
-                status = None
-                try:
-                    status = resp.status if resp else None
-                except Exception:
-                    status = None
-                title_now = ''
-                try:
-                    title_now = page.title()
-                except Exception:
-                    pass
-                log(f"  - after login recovery goto: url={page.url}, status={status}, title={title_now}")
-            except Exception as e:
-                write_debug_artifacts(page, 'step1-post-login-goto-failed')
-                fail(f"Step 1 post-login goto failed: {type(e).__name__}: {e}")
-        if any(x in page.url for x in _login_domains):
-            fail(f"카카오 로그인 세션 만료. login.sh 자동 복구 후에도 로그인 페이지 유지됨. (redirected: {page.url})")
+            page.on('dialog', handle_dialog)
+        return page, ownership
+    except Exception:
+        fail('publish/recovered-editor-unconfirmed' if recovering else 'publish/editor-open-failed')
 
-    # TinyMCE 대기
-    log("  - tinymce 대기...")
-    for i in range(20):
-        ready = page.evaluate("typeof tinymce !== 'undefined' && tinymce.activeEditor && tinymce.activeEditor.initialized")
-        if ready:
-            break
-        time.sleep(2)
-    if needs_editor_recheck:
-        try:
-            editor_proven = (ready and recovered_editor_matches(page, resp, editor_blog, canonical)
-                             and page.locator('#post-title-inp').is_visible()
-                             and matches_editor_navigation(resp, page.url, editor_blog, canonical))
-        except Exception:
-            editor_proven = False
-        if not editor_proven:
-            fail('publish/recovered-editor-unconfirmed')
-    if not ready:
-        fail("tinymce not ready after 40s")
+
+def assert_clean_editor(page):
     # 에디터 초기화 검증
     stale_state = page.evaluate("""() => ({
-        title: (document.getElementById('post-title-inp')?.textContent || '').trim(),
+        title: !!(document.getElementById('post-title-inp')?.textContent || '').trim(),
         bodyLength: typeof tinymce !== 'undefined' && tinymce.activeEditor ? tinymce.activeEditor.getContent().length : -1,
         ogCount: typeof tinymce !== 'undefined' && tinymce.activeEditor ? tinymce.activeEditor.getBody().querySelectorAll('figure[data-ke-type=\"opengraph\"], [data-og-placeholder]').length : -1,
         imageCount: typeof tinymce !== 'undefined' && tinymce.activeEditor ? tinymce.activeEditor.getBody().querySelectorAll('figure[data-ke-type=\"image\"]').length : -1
     })""")
-    log(f"  - editor initial state: {stale_state}")
     if stale_state.get('title') or (stale_state.get('bodyLength', 0) > 20) or (stale_state.get('ogCount', 0) > 0) or (stale_state.get('imageCount', 0) > 0):
-        fail(f"editor not clean at start: {stale_state}")
+        fail("editor not clean at start")
+
+
+def prove_recovered_editor(page):
+    canonical = canonical_editor_host(BLOG, os.environ.get('TISTORY_EDITOR_HOST_PAIR', ''))
+    try:
+        with publisher_deadline(110):
+            resp = page.goto(NEWPOST_URL, wait_until='domcontentloaded', timeout=30000)
+            if not recovered_editor_matches(page, resp, BLOG, canonical):
+                raise RuntimeError
+            title = page.locator('#post-title-inp')
+            title.wait_for(state='visible', timeout=25000)
+            if not recovered_editor_matches(page, resp, BLOG, canonical):
+                raise RuntimeError
+            if not wait_tinymce(page, fail_on_error=True):
+                raise RuntimeError
+            assert_clean_editor(page)
+            if not (recovered_editor_matches(page, resp, BLOG, canonical) and title.is_visible()
+                    and matches_editor_navigation(resp, page.url, BLOG, canonical)):
+                raise RuntimeError
+    except Exception:
+        fail('publish/recovered-editor-unconfirmed')
+
+
+publish_lock.acquire()
+if mk_images.enabled:
+    mk_images.check_binding()
+
+opening_editor = True
+with ExitStack() as cleanup, report_failure_before_cleanup():
+    # Close each tab before its driver, after any failure evidence is written.
+    # Both stacks are empty after the handoff and own only fresh resources on return.
+    driver = ExitStack()
+    cleanup.callback(disconnect_publisher, driver)
+    tabs = cleanup.enter_context(ExitStack())
+    log("Step 1: 새 글 페이지 열기")
+    page, ownership = open_publisher_tab(driver, tabs)
+    try:
+        page.goto(NEWPOST_URL, wait_until='domcontentloaded', timeout=30000)
+        login_redirect = any(x in page.url for x in (
+            'auth/login', 'accounts.kakao.com', 'logins.daum.net', 'kauth.kakao.com'))
+    except Exception:
+        fail('publish/editor-open-failed')
+
+    if login_redirect:
+        log('  - login redirect detected')
+        try:
+            tabs.close()
+        except Exception:
+            fail('publish/login-tab-cleanup-unconfirmed')
+        if not ownership.closed:
+            fail('publish/login-tab-cleanup-unconfirmed')
+        if not disconnect_publisher(driver):
+            fail('publish/cdp-disconnect-failed')
+        del page, ownership
+        login_outcome, login_detail = run_login_recovery()
+        log(f"  - login recovery attempted: outcome={login_outcome}, detail={login_detail}")
+        if login_outcome not in ('verified', 'editor-unconfirmed'):
+            fail('publish/login-recovery-failed')
+        page, ownership = open_publisher_tab(driver, tabs, recovering=True)
+        prove_recovered_editor(page)
+    else:
+        if not wait_tinymce(page, fail_on_error=True):
+            fail("tinymce not ready after 40s")
+        assert_clean_editor(page)
+    ctx0 = page.context
+    opening_editor = False
     log("Step 1: 완료")
 
     # ── Helper JS 주입 (addScriptTag — CSP 우회) ──

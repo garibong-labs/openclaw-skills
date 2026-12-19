@@ -16,7 +16,7 @@ CLOSURE_CONFIRMED = 'Run tab cleanup: target disappearance confirmed'
 CLOSURE_UNCONFIRMED = 'Run tab cleanup: closure unconfirmed'
 
 
-def load_recovery(proc):
+def load_recovery(proc, blog='blog.example.test'):
     source = SCRIPT.read_text().split("<< 'PYTHON_SCRIPT'\n", 1)[1].rsplit('\nPYTHON_SCRIPT', 1)[0]
     with warnings.catch_warnings():
         warnings.simplefilter('ignore', SyntaxWarning)
@@ -28,7 +28,7 @@ def load_recovery(proc):
         os=SimpleNamespace(environ={'TISTORY_LOGIN_CRED_FILE': 'fixture.cred',
                                     'TISTORY_LOGIN_SCRIPT': 'fixture.sh'}),
         subprocess=SimpleNamespace(run=run, TimeoutExpired=subprocess.TimeoutExpired),
-        BLOG='blog.example.test', CDP_PORT='23456', re=re, sys=sys,
+        BLOG=blog, CDP_PORT='23456', re=re, sys=sys,
         EDITOR_UNCONFIRMED_EXIT=42,
         EDITOR_UNCONFIRMED_MESSAGE='❌ 로그인 화면을 벗어났지만 티스토리 편집기 확인이 완료되지 않았습니다.',
         CLOSURE_CONFIRMED=CLOSURE_CONFIRMED, CLOSURE_UNCONFIRMED=CLOSURE_UNCONFIRMED,
@@ -64,7 +64,7 @@ class LoginRecoveryTests(unittest.TestCase):
             return subprocess.CompletedProcess(command, 0, 'login verified', '')
 
         run.side_effect = complete_or_timeout
-        self.assertEqual(recovery(), ('verified', 'login verified'))
+        self.assertEqual(recovery(), ('verified', ''))
         run.assert_called_once()
         self.assertEqual(run.call_args.kwargs['timeout'], 240)
 
@@ -77,8 +77,21 @@ class LoginRecoveryTests(unittest.TestCase):
                           f'Tistory login: stage=manage-screen result={outcome} elapsed_ms=12']
                 expected = stages + [closure]
                 result, logged = self.invoke(returncode, 'login summary\n', '\n'.join(expected))
-                self.assertEqual(result, ('verified' if returncode == 0 else 'failed', 'login summary'))
+                self.assertEqual(result, ('verified' if returncode == 0 else 'failed', ''))
                 self.assertEqual(logged, expected)
+
+    def test_only_exact_post_submit_codes_pass_and_stdout_is_never_reflected(self):
+        for code in ('rejected', 'human-challenge', 'unconfirmed', 'left-login'):
+            with self.subTest(code=code):
+                stage = f'Tistory login: stage=post-submit-transition result={code} elapsed_ms=23'
+                invalid = [stage + ' private-marker', stage.replace(code, 'other'),
+                           stage.replace('post-submit-transition', 'form-request'),
+                           'private-marker\v' + stage, stage.replace('23', '-1')]
+                result, logged = self.invoke(1, 'https://example.test/private-marker',
+                                             '\n'.join(invalid + [stage]))
+                self.assertEqual(logged, [stage])
+                self.assertNotIn('private-marker', str(result))
+                self.assertEqual(result[0], 'failed')
 
     def test_stderr_fallback_never_copies_unrecognized_lines(self):
         stage = 'Tistory login: stage=post-submit-transition result=human-challenge elapsed_ms=22'
@@ -124,3 +137,17 @@ class LoginRecoveryTests(unittest.TestCase):
         result, logged = self.invoke_mock(OSError('could not open fixture.cred'))
         self.assertEqual(result, ('failed', 'login helper execution failed'))
         self.assertEqual(logged, [])
+
+    def test_unconfirmed_exit_requires_explicit_blog_and_exact_final_marker(self):
+        marker = '❌ 로그인 화면을 벗어났지만 티스토리 편집기 확인이 완료되지 않았습니다.'
+        for blog, summary, expected in (
+                ('blog.example.test', 'private-marker\n' + marker + '\n', 'editor-unconfirmed'),
+                ('', marker, 'failed'),
+                ('blog.example.test', 'private-marker\v' + marker, 'failed'),
+                ('blog.example.test', marker + '\nprivate-marker', 'failed')):
+            with self.subTest(blog=blog, summary=summary):
+                recovery, run = load_recovery(subprocess.CompletedProcess([], 42, summary, ''), blog)
+                outcome, detail = recovery()
+                self.assertEqual(outcome, expected)
+                self.assertNotIn('private-marker', detail)
+                run.assert_called_once()
