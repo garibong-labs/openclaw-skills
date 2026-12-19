@@ -50,7 +50,7 @@ fi
 
 exec python3 - "$CDP_PORT" "$CRED_FILE" "$BLOG" "$SCRIPT_DIR" << 'PYTHON_SCRIPT'
 import sys, json, time, re, os
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from urllib.parse import urlsplit
 
 sys.path.insert(0, sys.argv[4])
@@ -65,6 +65,10 @@ class LoginStopped(Exception):
 
 
 class HumanChallenge(LoginStopped):
+    pass
+
+
+class LoginRejected(LoginStopped):
     pass
 
 
@@ -84,8 +88,8 @@ def is_login_page(url, blog):
     return path == '/auth/login' or path.startswith('/auth/login/')
 
 
-def guard_human_challenge(page):
-    if has_human_challenge(page):
+def guard_human_challenge(page, visible_text=None):
+    if has_human_challenge(page, visible_text):
         raise HumanChallenge('사용자 인증이 필요합니다. 브라우저에서 직접 인증 후 다시 실행하세요.')
 
 
@@ -141,10 +145,28 @@ def select_simple_account(page, expected_id, blog):
             delay = min(delay * 2, 1.0)
 
 
+def visible_login_rejection(text):
+    # 제출 후 카카오 화면에 표시된 구체적인 거부 문구만 분류한다.
+    # 오류 영역의 존재, 로그인 폼 유지, HTTP 응답만으로는 추정하지 않는다.
+    return bool(re.search(
+        r'(?:카카오\s*계정|아이디|이메일|계정\s*정보|비밀번호)(?:이|가|을|를)?\s*'
+        r'(?:(?:일치하지|올바르지|맞지|정확하지)\s*않습니다|틀렸습니다|다시\s*확인해\s*주세요)'
+        r'|(?:카카오\s*계정|아이디|이메일)\s*(?:또는|이나)\s*비밀번호를\s*확인해\s*주세요'
+        r'|please\s+check\s+your\s+kakao\s*account\s+or\s+password\b'
+        r'|(?:incorrect|invalid)\s+(?:(?:kakao\s*account|email|id)\s+or\s+)?password\b'
+        r'|(?:kakao\s*account|email|id)\s+or\s+password\s+is\s+incorrect\b',
+        text, re.I))
+
+
 def wait_login_state(page, blog, allow_simple=False, allow_form=True):
     deadline = time.monotonic() + 15
     while True:
-        guard_human_challenge(page)
+        # 같은 화면에서 인증 요구와 거부 문구가 겹치면 사용자 인증을 우선한다.
+        text = page.locator('body').inner_text(timeout=2000) if not allow_form else None
+        guard_human_challenge(page, text)
+        if (not allow_form and secure_host(page.url) == 'accounts.kakao.com'
+                and visible_login_rejection(text)):
+            raise LoginRejected('카카오 로그인 요청이 거부되었습니다. 로그인 정보를 확인하세요.')
         if not is_login_page(page.url, blog):
             return 'left-login'
         if allow_simple and is_simple_login(page):
@@ -208,6 +230,9 @@ def submit_password_form(page, blog):
                 wait_login_state(page, blog, allow_form=False)
             except HumanChallenge:
                 login_diagnostic('post-submit-transition', 'human-challenge', started)
+                raise
+            except LoginRejected:
+                login_diagnostic('post-submit-transition', 'rejected', started)
                 raise
             except Exception:
                 login_diagnostic('post-submit-transition', 'unconfirmed', started)
@@ -324,12 +349,21 @@ if not kakao_id or not kakao_pw:
 
 from playwright.sync_api import sync_playwright
 
-exempt_local_cdp_from_proxy(CDP_PORT)
-with sync_playwright() as p, ExitStack() as tabs:
-    browser = p.chromium.connect_over_cdp(CDP_URL)
-    ctx = browser.contexts[0] if browser.contexts else browser.new_context()
-    page = tabs.enter_context(owned_page(ctx, CDP_PORT))
+@contextmanager
+def login_page():
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.connect_over_cdp(CDP_URL, timeout=30000)
+            ctx = browser.contexts[0] if browser.contexts else browser.new_context()
+            with owned_page(ctx, CDP_PORT) as page:
+                yield page
+    except Exception:
+        print('❌ 로그인 브라우저 연결 또는 정리에 실패했습니다.', flush=True)
+        sys.exit(1)
 
+
+exempt_local_cdp_from_proxy(CDP_PORT)
+with login_page() as page:
     print('Tistory 로그인 확인', flush=True)
     try:
         started = time.monotonic()

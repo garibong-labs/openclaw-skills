@@ -71,7 +71,7 @@ def matches_editor_navigation(response, page_url, blog, canonical=None):
             and secure_host(response.url) == secure_host(page_url))
 
 
-def has_human_challenge(page):
+def has_human_challenge(page, visible_text=None):
     # 표시된 인증 요구만 검사하며 본문/URL/예외 원문은 출력하지 않는다.
     path = urlsplit(page.url).path.lower()
     challenge = page.locator(
@@ -79,10 +79,12 @@ def has_human_challenge(page):
         'iframe[title*="recaptcha" i], input[autocomplete="one-time-code"], '
         'input[name*="otp" i], input[name*="captcha" i], '
         '[id*="captcha" i], [class*="captcha" i]')
-    text = page.locator('body').inner_text(timeout=2000)
+    text = visible_text if visible_text is not None else page.locator('body').inner_text(timeout=2000)
     return bool(any(challenge.nth(i).is_visible() for i in range(challenge.count()))
                 or re.search(r'/(?:captcha|challenge|two[-_]?step|2fa|mfa|verify)(?:/|$)', path)
                 or re.search(r'captcha|2단계\s*인증|추가\s*인증|본인\s*인증|'
                              r'인증\s*번호|보안\s*문자|로봇이\s*아닙|'
+                             r'카카오톡(?:으로|에서)\s*인증|인증\s*요청을\s*보냈습니다|'
+                             r'additional\s*verification|verify\s+your\s+identity|'
                              r'two[- ](?:step|factor)|verification\s*code|verify\s+you\s+are\s+human',
                              text, re.I))
