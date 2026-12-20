@@ -21,6 +21,7 @@ FUNCTION_NAMES = {
     "scrap_response_matches",
     "classify_scrap_code",
     "summarize_scrap_responses",
+    "daum_cp_news_url",
     "daum_article_og_url",
     "daum_article_dedup_key",
     "select_daum_fallback_url",
@@ -503,6 +504,121 @@ class DaumNextSourceFallbackTests(OGRetryFallbackTests):
             "responses": [scrap_response(url, blog="publisher.example")],
             "status": not_found_status(),
         }
+
+    def cp_failure(self, url=DAUM_REDIRECT):
+        return {"responses": [scrap_response(url, 500, '{"code":"40002"}', blog="publisher.example")],
+                "status": not_found_status()}
+
+    def test_cp_fallback_uses_one_own_alternate_but_later_direct_wins(self):
+        second, third = DAUM_REDIRECT + "2", DAUM_REDIRECT + "3"
+        for phase in ("step5", "recovery"):
+            for direct in ([], [DAUM_REDIRECT_NEXT, DAUM_REDIRECT_THIRD]):
+                with self.subTest(phase=phase, direct=direct):
+                    ns, _, _ = self.make_namespace(TEMPLATE="daum-trends")
+                    entries = ns["normalize_og_entries"]([{
+                        "url": DAUM_REDIRECT, "cpFallbackAllowed": True,
+                        "fallbackUrls": [DAUM_REDIRECT, second + "?", second, second, third] + direct,
+                    }])
+                    target = direct[0] if direct else second
+                    status = dict(found_status(), cards=[{"sourceUrl": target}])
+                    page = FakePage([self.cp_failure(), self.cp_failure(), {"status": status}], cleanup_og_cards=1)
+                    summary = ns["render_og_cards"](page, entries, phase)
+                    self.assertEqual(summary, {"phase": phase, "ogCards": 1, "plainLinkFallbacks": []})
+                    self.assertEqual(page.enter_presses, 3)
+                    self.assertEqual(page.status_urls, [DAUM_REDIRECT] * 16 + [target])
+
+    def test_no_chaining_or_plain_link_after_failed_or_incomplete_third_attempt(self):
+        second, third = DAUM_REDIRECT + "2", DAUM_REDIRECT + "3"
+        ns, _, _ = self.make_namespace(TEMPLATE="daum-trends")
+        for candidates in ([second, third], [second, DAUM_REDIRECT_NEXT, third]):
+            statuses = [not_found_status(), dict(found_status(count=0), cards=[{"sourceUrl": second}])]
+            if DAUM_REDIRECT_NEXT not in candidates:
+                statuses.append(dict(found_status(), cards=[{"sourceUrl": second + "#other"}]))
+            for status in statuses:
+                expected = DAUM_REDIRECT_NEXT if DAUM_REDIRECT_NEXT in candidates else second
+                page = FakePage([self.cp_failure(), self.cp_failure(), dict(self.cp_failure(expected), status=status)])
+                with self.assertRaisesRegex(PublishAbort, "OG card render failed before publish"):
+                    ns["render_og_cards"](page, [{"url": DAUM_REDIRECT, "fallbackUrls": candidates}],
+                                          "step5", allow_plain_link_fallback=True)
+                self.assertEqual(page.enter_presses, 3)
+                self.assertEqual(page.prepare_calls[-1][1]["toUrl"], expected)
+
+    def test_cp_card_must_match_expected_position_and_final_count(self):
+        alternate = DAUM_REDIRECT + "2"
+        ns, _, _ = self.make_namespace(TEMPLATE="daum-trends")
+        for sources, count, message in [
+            ([alternate, DAUM_PRIMARY], 2, "OG card render failed before publish"),
+            ([DAUM_PRIMARY, alternate], 1, "OG card count mismatch before publish"),
+        ]:
+            status = dict(found_status(count=2), cards=[{"sourceUrl": url} for url in sources])
+            page = FakePage([{"status": found_status()}, self.cp_failure(), self.cp_failure(),
+                             {"status": status}], cleanup_og_cards=count)
+            with self.assertRaisesRegex(PublishAbort, message):
+                ns["render_og_cards"](page, [
+                    DAUM_PRIMARY, {"url": DAUM_REDIRECT, "fallbackUrls": [alternate]},
+                ], "recovery")
+            self.assertEqual(page.enter_presses, 4)
+
+    def test_cp_requires_exact_candidate_news_position_and_own_slot(self):
+        cp = DAUM_REDIRECT + "2"
+        invalid = [
+            None, 123, DAUM_REDIRECT, cp + "/", cp + "?", cp + "#", cp + "?a=b", cp + "#x",
+            cp + "\n", " " + cp, cp + " ", cp + "\t1", cp + "\x00", cp + "\u00a0", cp + "１",
+            cp.replace("https:", "http:"), cp.replace(".net/", ".net:443/"), cp.replace("/p/", "/v/"),
+            cp.replace("cp.", "user@cp."), cp.replace("cp.", "CP."), cp.replace("cp.", "сp."),
+            cp.replace(".net/", ".net.example/"), cp.replace("/p/", "/p/%31"),
+        ]
+        ns, _, _ = self.make_namespace(TEMPLATE="daum-trends")
+        for flags, candidates in [({}, [cp]), ({"cpFallbackAllowed": False}, [cp]),
+                                  ({"cpFallbackAllowed": True}, invalid + [DAUM_REDIRECT + "3"])]:
+            entries = ns["normalize_og_entries"]([
+                dict(flags, url=DAUM_REDIRECT, fallbackUrls=candidates),
+                {"url": DAUM_REDIRECT + "3", "fallbackUrls": [cp], "cpFallbackAllowed": True},
+            ])
+            page = FakePage([self.cp_failure(), self.cp_failure()])
+            with self.assertRaisesRegex(PublishAbort, "OG card render failed before publish"):
+                ns["render_og_cards"](page, entries, "step5", allow_plain_link_fallback=True)
+            self.assertEqual(page.enter_presses, 2)
+
+    def test_cp_fallback_accepts_same_confirmed_40002_forms_as_direct_article(self):
+        alternate = DAUM_REDIRECT + "2"
+        numeric = self.redirect_failure()
+        string = self.cp_failure()
+        text = {"responses": [scrap_response(DAUM_REDIRECT, 500, "code=40002")]}
+        mixed = {"responses": numeric["responses"] + string["responses"]}
+        ns, _, _ = self.make_namespace(TEMPLATE="daum-trends")
+        for label, first, retry in [
+            ("numeric", numeric, numeric), ("string", string, string),
+            ("numeric then string", numeric, string), ("string then numeric", string, numeric),
+            ("exact text", text, text), ("multiple matching responses", mixed, string),
+        ]:
+            with self.subTest(case=label):
+                status = dict(found_status(), cards=[{"sourceUrl": alternate}])
+                page = FakePage([first, retry, {"status": status}])
+                result = self.render(ns, page, DAUM_REDIRECT, fallback_urls=[alternate])
+                self.assertEqual(result, alternate)
+                self.assertEqual(page.enter_presses, 3)
+
+    def test_cp_fallback_requires_both_confirmations_and_daum_template(self):
+        for template, other in [
+            ("simple-post", self.cp_failure()), ("mk-review", self.cp_failure()),
+            ("daum-trends", {"responses": []}),
+            ("daum-trends", {"responses": [scrap_response(DAUM_REDIRECT, 500, '{"code":"40002x"}')]}),
+            ("daum-trends", {"responses": [scrap_response(DAUM_REDIRECT, 500, '{"code":40002'),
+                                          *self.cp_failure()["responses"]]}),
+            ("daum-trends", {"responses": [self.scrap_40009(DAUM_REDIRECT),
+                                          *self.redirect_failure()["responses"]]}),
+            ("daum-trends", {"responses": [self.scrap_40009(DAUM_REDIRECT)]}),
+            ("daum-trends", {"responses": [scrap_response(DAUM_REDIRECT, 500, "code=40002.5")]}),
+            ("daum-trends", {"responses": [scrap_response(DAUM_REDIRECT, 502, '{"code":"40002"}')]}),
+            ("daum-trends", self.cp_failure(DAUM_REDIRECT + "2")),
+        ]:
+            ns, _, _ = self.make_namespace(TEMPLATE=template)
+            for attempts in ([other, self.cp_failure()], [self.cp_failure(), other]):
+                page = FakePage(attempts)
+                with self.assertRaisesRegex(PublishAbort, "OG card render failed before publish"):
+                    self.render(ns, page, DAUM_REDIRECT, fallback_urls=[DAUM_REDIRECT + "2"])
+                self.assertEqual(page.enter_presses, 2)
 
     def test_redirect_40002_uses_own_first_eligible_candidate_in_both_phases(self):
         for phase in ("step5", "recovery"):

@@ -253,6 +253,24 @@ class PlainLinkFallbackTests(unittest.TestCase):
 
     # ── every excluded path stays fail-closed / unchanged ───────────────────
 
+    def test_40009_ignores_cp_alternate_for_original_plain_link_receipt(self):
+        ns, _, _ = self.make_namespace()
+        ns["TEMPLATE"] = "daum-trends"
+        original = base.DAUM_REDIRECT
+        failure = {"responses": [scrap_40009(original)], "status": base.not_found_status()}
+        page = PlainLinkPage([failure, failure])
+        receipt = self.render(ns, page, original, fallback_urls=[original + "2"], allow=True)
+        self.assertEqual(receipt, {
+            "plainLinkFallback": True, "url": original, "phase": "step5",
+            "reason": "confirmed scrap 500/code=40009 twice, no eligible Daum candidate",
+        })
+        self.assertEqual(page.enter_presses, 2)
+        self.assertEqual(page.convert_calls, [original])
+        page = PlainLinkPage([failure, failure, {"status": base.found_status()}])
+        self.assertEqual(self.render(ns, page, original, fallback_urls=[original + "2", DAUM_NEXT],
+                                     allow=True), DAUM_NEXT)
+        self.assertEqual(page.convert_calls, [])
+
     def test_eligible_daum_candidate_still_tried_once_and_wins(self):
         ns, _, _ = self.make_namespace()
         page = PlainLinkPage([

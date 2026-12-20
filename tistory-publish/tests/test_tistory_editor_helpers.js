@@ -415,6 +415,31 @@ function makeFigure() {
   assert.strictEqual(ensureIntroArticleSeparator(normalizedHtml), normalizedHtml);
 }
 
+for (const file of ['tistory-editor-helpers.js', 'tistory-publish.js']) {
+  const cp = 'https://cp.news.search.daum.net/p/1';
+  const heading = { tagName: 'H2', textContent: 'Topic', hasAttribute: () => false };
+  const slot = raw => ({
+    tagName: 'P',
+    getAttribute: name => name === 'data-og-placeholder' ? cp : raw,
+  });
+  const nodes = [slot(cp), heading, slot(cp + '2 ' + cp + '3'), slot(cp + '4'), slot(cp + '5')];
+  for (const bad of [' ' + cp, cp + ' ', cp + '\n', cp + '\t3', cp + ' 3', cp + '\u00a0']) {
+    nodes.push(heading, slot(bad));
+  }
+  const body = { querySelectorAll: selector => {
+    assert.strictEqual(selector, 'h2, [data-og-placeholder]');
+    return nodes;
+  } };
+  const sandbox = { console, URL, window: {}, document: {},
+    tinymce: { activeEditor: { getBody: () => body } } };
+  vm.createContext(sandbox);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'scripts', file), 'utf8'), sandbox);
+  const entries = Array.from(sandbox.getOGPlaceholderEntries(true));
+  assert.deepStrictEqual(entries.map(entry => entry.cpFallbackAllowed),
+    [false, true, false, false, false, false, false, false, false, false]);
+  assert.deepStrictEqual([...entries[1].fallbackUrls], [cp + '2', cp + '3']);
+}
+
 console.log('tistory-editor-helpers tests passed');
 
 // ── setRepresentImageFromEditor — 대표이미지 결정적 선택 (양쪽 helper 파일 동기화 검증) ──
