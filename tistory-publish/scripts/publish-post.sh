@@ -511,23 +511,33 @@ def daum_article_dedup_key(url):
     return parts.netloc.lower() + parts.path.rstrip('/')
 
 
-def select_daum_fallback_url(current_url, candidate_urls):
+def daum_cp_news_url(url):
+    return isinstance(url, str) and re.fullmatch(
+        r'https://cp\.news\.search\.daum\.net/p/[0-9]+', url
+    ) is not None
+
+
+def select_daum_fallback_url(current_url, candidate_urls, *, allow_cp=False):
     """First eligible distinct Daum article among this placeholder's own
     ordered candidates. Skips the current URL, exact/normalized duplicates,
     malformed values, and non-Daum URLs; None when nothing is eligible."""
     if not isinstance(candidate_urls, (list, tuple)):
         return None
+    # Never stop at a CP candidate: even a later direct article wins.
+    cp_candidate = None
     current_key = daum_article_dedup_key(current_url)
     for candidate in candidate_urls:
         if not isinstance(candidate, str):
             continue
+        if allow_cp and cp_candidate is None and candidate != current_url and daum_cp_news_url(candidate):
+            cp_candidate = candidate
         eligible = daum_article_og_url(candidate)
         if eligible is None:
             continue
         if daum_article_dedup_key(eligible) == current_key:
             continue
         return eligible
-    return None
+    return cp_candidate
 
 
 def safe_plain_link_source_url(url):
@@ -673,9 +683,13 @@ def normalize_og_entries(raw_entries):
             url = ''
         if not isinstance(fallback_urls, list):
             fallback_urls = []
+        # Older helpers cannot prove the news position or raw separators.
+        # Keep their existing direct-article behavior without authorizing CP.
+        cp_allowed = isinstance(raw, dict) and raw.get('cpFallbackAllowed') is True
         entries.append({
             'url': url,
-            'fallbackUrls': [c for c in fallback_urls if isinstance(c, str)],
+            'fallbackUrls': [c for c in fallback_urls if isinstance(c, str)
+                             and (cp_allowed or not daum_cp_news_url(c))],
         })
     return entries
 
@@ -762,12 +776,11 @@ def attempt_og_render(page, target_url, min_card_count, *, confirm_500_40002=Fal
     }
 
 
-def render_og_card_with_fallback(page, url, index, phase, fallback_urls=None, allow_plain_link_fallback=False):
+def render_og_card_with_fallback(page, url, index, phase, fallback_urls=None,
+                                 allow_plain_link_fallback=False, reserved_cp_urls=()):
     prefix = '' if phase == 'step5' else f'{phase} '
     attempts = []
-    daum_redirect = TEMPLATE == 'daum-trends' and re.fullmatch(
-        r'https://cp\.news\.search\.daum\.net/p/[0-9]+', url
-    ) is not None
+    daum_redirect = TEMPLATE == 'daum-trends' and daum_cp_news_url(url)
 
     def describe(attempt_url, kind, outcome):
         scrap = outcome.get('scrap') or {}
@@ -852,7 +865,8 @@ def render_og_card_with_fallback(page, url, index, phase, fallback_urls=None, al
 
     # Daum 다음 기사 폴백: 확정 500/40009와 daum-trends의 정확한 뉴스
     # 리다이렉트에서 확정 500/40002가 각각 두 번 관측된 경우, 이 placeholder의
-    # 첫 적격 v.daum.net 기사 URL을 정확히 1회 시도한다.
+    # 첫 적격 v.daum.net 기사를 우선한다. 40002에서만 직접 기사가 없으면
+    # 같은 뉴스 슬롯의 다른 CP URL 하나를 대신 쓴다. 두 경로 모두 총 1회다.
     both_confirmed_500_40009 = len(attempts) == 2 and all(
         attempt.get('scrapObserved')
         and attempt.get('scrapStatus') == 500
@@ -861,7 +875,12 @@ def render_og_card_with_fallback(page, url, index, phase, fallback_urls=None, al
     )
     if both_confirmed_500_40009 or both_confirmed_redirect_40002:
         scrap_code = '40009' if both_confirmed_500_40009 else '40002'
-        next_daum_url = select_daum_fallback_url(url, fallback_urls)
+        next_daum_url = select_daum_fallback_url(
+            url, fallback_urls, allow_cp=both_confirmed_redirect_40002,
+        )
+        # Never advance past the one selected candidate to borrow another slot.
+        if daum_cp_news_url(next_daum_url) and next_daum_url in reserved_cp_urls:
+            next_daum_url = None
         if next_daum_url:
             log(f"  - {prefix}OG [{url[:40]}...] scrap 500/code={scrap_code} confirmed twice; trying next Daum source once: {next_daum_url}")
             time.sleep(og_backoff_delay_s(2))
@@ -877,7 +896,13 @@ def render_og_card_with_fallback(page, url, index, phase, fallback_urls=None, al
             if outcome['found'] and (
                 not both_confirmed_redirect_40002 or attempts[-1]['ogCardCount'] >= index
             ):
-                return next_daum_url
+                # CP fallback source markers must match literally, even if
+                # the generic helper normalizes a fragment or trailing slash.
+                if not daum_cp_news_url(next_daum_url):
+                    return next_daum_url
+                cards = outcome['ogStatus'].get('cards') or []
+                if len(cards) >= index and cards[index - 1].get('sourceUrl') == next_daum_url:
+                    return next_daum_url
         elif both_confirmed_500_40009 and allow_plain_link_fallback and safe_plain_link_source_url(url):
             # plain-link 폴백: 확정 500/40009 + 적격 Daum 후보 없음 + caller의
             # 명시적 opt-in + 보수적 safe external URL일 때만. 변환/검증/집계
@@ -909,6 +934,7 @@ def render_og_cards(page, og_entries, phase, allow_plain_link_fallback=False):
     prefix = '' if phase == 'step5' else f'{phase} '
     ensure_og_helpers(page, require_plain_link_helpers=allow_plain_link_fallback)
     card_count = 0
+    reserved = {entry.get('url') if isinstance(entry, dict) else entry for entry in og_entries}
     for entry in og_entries:
         if isinstance(entry, dict):
             url = entry.get('url') or ''
@@ -918,7 +944,7 @@ def render_og_cards(page, og_entries, phase, allow_plain_link_fallback=False):
             fallback_urls = []
         outcome = render_og_card_with_fallback(
             page, url, card_count + 1, phase, fallback_urls,
-            allow_plain_link_fallback=allow_plain_link_fallback,
+            allow_plain_link_fallback=allow_plain_link_fallback, reserved_cp_urls=reserved,
         )
         if isinstance(outcome, dict) and outcome.get('plainLinkFallback'):
             summary['plainLinkFallbacks'].append({
@@ -928,6 +954,8 @@ def render_og_cards(page, og_entries, phase, allow_plain_link_fallback=False):
             })
         else:
             card_count += 1
+            if daum_cp_news_url(outcome):
+                reserved.add(outcome)
     plain_link_count = len(summary['plainLinkFallbacks'])
     expected_cards = len(og_entries) - plain_link_count
     cleanup_result = page.evaluate("typeof cleanupOGResiduals === 'function' ? cleanupOGResiduals() : null")
@@ -2370,9 +2398,10 @@ with ExitStack() as cleanup, report_failure_before_cleanup():
     # placeholder별 Daum 다음 기사 폴백 후보까지 함께 수집한다. 구버전 helper가
     # entries 함수를 못 주면 후보 없는 기존 동작으로 fail-closed 축소된다.
     og_entries = normalize_og_entries(page.evaluate(
-        "typeof getOGPlaceholderEntries === 'function'"
-        " ? getOGPlaceholderEntries()"
-        " : (typeof getOGPlaceholders === 'function' ? getOGPlaceholders() : [])"
+        "(daum) => typeof getOGPlaceholderEntries === 'function'"
+        " ? getOGPlaceholderEntries(daum)"
+        " : (typeof getOGPlaceholders === 'function' ? getOGPlaceholders() : [])",
+        TEMPLATE == 'daum-trends',
     ))
     log(f"  - OG URLs: {len(og_entries)}")
     # plain-link 폴백은 daum-trends가 명시적으로 켤 때만, 그리고 strict custom

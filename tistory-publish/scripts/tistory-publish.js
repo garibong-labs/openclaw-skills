@@ -484,19 +484,34 @@ function getOGPlaceholders() {
  * 속성이 없거나 파싱할 수 없으면 빈 후보로 fail-closed.
  * (tistory-editor-helpers.js와 동기화 유지)
  */
-function getOGPlaceholderEntries() {
+function getOGPlaceholderEntries(daum = false) {
   const editor = tinymce.activeEditor;
-  const placeholders = editor.getBody().querySelectorAll('[data-og-placeholder]');
-  return Array.from(placeholders).map(el => {
-    let fallbackUrls = [];
+  const selector = daum ? 'h2, [data-og-placeholder]' : '[data-og-placeholder]';
+  const entries = [];
+  let newsSlot = false;
+  for (const el of editor.getBody().querySelectorAll(selector)) {
+    // 각 이슈의 첫 카드만 뉴스다. 이후 커뮤니티·프로필은 CP 후보를 쓸 수 없다.
+    if (daum && el.tagName === 'H2' && !el.hasAttribute('data-og-placeholder')) {
+      newsSlot = !!el.textContent.trim();
+      continue;
+    }
+    const entry = { url: el.getAttribute('data-og-placeholder'), fallbackUrls: [] };
     try {
       const raw = el.getAttribute('data-og-fallback-urls') || '';
-      fallbackUrls = raw.split(/\s+/).filter(Boolean);
+      entry.fallbackUrls = raw.split(/\s+/).filter(Boolean);
+      // CP 후보는 생성기가 쓰는 단일 ASCII 공백 구분만 허용한다.
+      if (daum) {
+        // 숫자 ID 중간의 공백을 URL 구분자로 오인하지 않는다.
+        entry.cpFallbackAllowed = newsSlot && raw === entry.fallbackUrls.join(' ')
+          && !entry.fallbackUrls.some(token => /^[0-9]+$/.test(token));
+      }
     } catch (e) {
-      fallbackUrls = [];
+      entry.fallbackUrls = [];
     }
-    return { url: el.getAttribute('data-og-placeholder'), fallbackUrls };
-  });
+    entries.push(entry);
+    newsSlot = false;
+  }
+  return entries;
 }
 
 /**
