@@ -115,7 +115,8 @@ class PreflightTests(unittest.TestCase):
         call_log = f'\r\nCall log:\n  - <ws connecting> {endpoint}\n  - <ws disconnected> code=1006'
         for reason, messages in [
                 ('chrome_init_refused', [
-                    'Protocol error (Browser.setDownloadBehavior): Browser context management is not supported']),
+                    'Protocol error (Browser.setDownloadBehavior): Browser context management is not supported',
+                    'Protocol error (Browser.setDownloadBehavior): Browser context management is not supported.']),
                 ('transport_disconnected', [
                     'WebSocket closed', 'WebSocket disconnected', 'WebSocket connection closed',
                     'WebSocket closed: 1006 (abnormal closure)', 'WebSocket disconnected code=1006',
@@ -141,6 +142,9 @@ class PreflightTests(unittest.TestCase):
     def test_attach_ambiguous_or_incidental_text_is_other(self):
         for index, message in enumerate([
                 'Protocol error (Browser.setDownloadBehavior): Target closed',
+                'Protocol error (Browser.setDownloadBehavior): Browser context management is not supported..',
+                'Protocol error (Browser.setDownloadBehavior): Browser context management is not supported. SENTINEL',
+                'Protocol error (Browser.setDownloadBehavior): Browser context management is not supported here',
                 'Protocol error (Target.createBrowserContext): Browser context management is not supported',
                 'Browser context management is not supported',
                 'Target page, context or browser has been closed',

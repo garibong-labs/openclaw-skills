@@ -202,8 +202,9 @@ def _attach_failure_reason(exc, playwright_timeout_error):
     except Exception:
         return 'other'
 
-    if line == ('Protocol error (Browser.setDownloadBehavior): '
-                'Browser context management is not supported'):
+    refusal = ('Protocol error (Browser.setDownloadBehavior): '
+               'Browser context management is not supported')
+    if line in (refusal, refusal + '.'):
         return 'chrome_init_refused'
 
     if re.fullmatch(r'Unexpected status [45][0-9]{2} when connecting to https?://\S+'
