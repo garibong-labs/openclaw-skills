@@ -30,7 +30,7 @@
   - 탭당 최대 5초의 독립 worker가 정확한 ID에 1회 종료를 요청하고 유효한 CDP 목록에서 소멸을 확인한다. 식별·종료 확인 실패는 고정된 stderr 메시지만 남긴다. 잠금·제출 상태·발행 결과·종료 코드·재시도 규칙은 유지한다.
 
 - **CDP 연결 실패 진단 로그 보강**
-  - attach 실패 시 실제 적용한 제한 시간, 소요 시간, Playwright 예외 타입으로 구분한 `timeout` 또는 `other`를 기록한다.
+  - attach 실패 시 실제 적용한 제한 시간과 소요 시간을 기록하고 호출자가 지정한 Playwright 예외 타입(`timeout`)을 우선한다. Chrome 초기화 거부(`chrome_init_refused`), 전송 중단(`transport_disconnected`), HTTP 거부(`http_rejected`)를 구분하며 모호하거나 읽을 수 없는 예외는 `other`로 남긴다. 예외 원문은 기록하지 않는다.
   - `/json/list` 조회 실패 시 조회 소요 시간과 허용된 고정 사유를 기록한다. 실제 연결 1회, 성공한 연결 재사용, 진단 예산과 `publish/cdp-attach-failed` 결과를 유지한다.
 
 - **Daum Trends 본문 이미지의 슬롯별 업로드 확인**

@@ -191,16 +191,57 @@ def run_diagnostics(port, log):
         reason, int((time.monotonic() - started) * 1000)))
 
 
+def _attach_failure_reason(exc, playwright_timeout_error):
+    if playwright_timeout_error is not None and isinstance(exc, playwright_timeout_error):
+        return 'timeout'
+    try:
+        # Only the primary error line is evidence. Call logs can describe normal
+        # teardown, and endpoints, headers and response bodies can contain secrets.
+        line = str(exc).partition('\n')[0].strip()
+        line = line.removeprefix('BrowserType.connect_over_cdp:').lstrip()
+    except Exception:
+        return 'other'
+
+    if line == ('Protocol error (Browser.setDownloadBehavior): '
+                'Browser context management is not supported'):
+        return 'chrome_init_refused'
+
+    if re.fullmatch(r'Unexpected status [45][0-9]{2} when connecting to https?://\S+'
+                    r'(?: This does not look like a DevTools server, try connecting via ws://\.)?', line):
+        return 'http_rejected'
+
+    # Playwright puts the HTTP status after the entire WebSocket URL.
+    handshake = re.fullmatch(
+        r'(?:WebSocket error: wss?://\S+ |(?:WebSocket error: )?Unexpected server response: |'
+        r'server rejected WebSocket connection: HTTP |WebSocket handshake rejected: HTTP |'
+        r'Handshake status )([45][0-9]{2})(?: (.+))?', line.partition(' -+-+- ')[0])
+    if handshake:
+        status, phrase = handshake.groups()
+        if phrase is None or phrase == http.client.responses.get(int(status)):
+            return 'http_rejected'
+
+    line = line.removeprefix('WebSocket error:').lstrip()
+    if re.fullmatch(r'WebSocket (?:connection )?(?:closed|disconnected)'
+                    r'(?:(?:: | code=)[0-9]{4}(?: \(abnormal closure\))?)?|'
+                    r'WebSocket (?:was )?closed before the connection was established|'
+                    r'WebSocket is not open: readyState 3 \(CLOSED\)|'
+                    r'(?:\[Errno [0-9]+\] )?Connection reset(?: by peer)?|'
+                    r'(?:(?:read|write|connect) )?ECONNRESET|socket hang up|'
+                    r'Connection closed(?: while reading from the driver)?', line, re.IGNORECASE):
+        return 'transport_disconnected'
+    return 'other'
+
+
 def connect_preflight(chromium, port, timeout_ms, log, *, playwright_timeout_error=None):
     """Return the one real Playwright connection, or fail before any editor access."""
     started = time.monotonic()
     try:
         browser = chromium.connect_over_cdp('http://127.0.0.1:{}'.format(port), timeout=timeout_ms)
     except Exception as exc:
-        timed_out = playwright_timeout_error is not None and isinstance(exc, playwright_timeout_error)
-        reason = 'timeout' if timed_out else 'other'
+        elapsed = bounded_duration_ms(started)
+        reason = _attach_failure_reason(exc, playwright_timeout_error)
         log('CDP stage=attach status=failed duration_ms={} timeout_ms={} reason={}'.format(
-            bounded_duration_ms(started), timeout_ms, reason))
+            elapsed, timeout_ms, reason))
         try:
             run_diagnostics(port, log)
         except Exception:

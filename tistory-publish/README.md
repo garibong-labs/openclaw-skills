@@ -287,7 +287,17 @@ Daum Trends처럼 이미지 3장이 글의 핵심 산출물인 파이프라인�
 
 현재 `publish-post.sh`는 발행 잠금을 획득한 뒤, 에디터 탭 생성·로그인 복구 전에 실제 `connect_over_cdp`를 한 번 수행합니다. 기본 제한 시간은 **15000ms**이며 `--cdp-connect-timeout-ms N` 또는 `TISTORY_CDP_CONNECT_TIMEOUT_MS`로 **1000~60000ms** 범위에서 설정합니다(CLI 우선). 로그인 복구가 필요한 경우에만 발행기 연결을 종료하고 도구가 끝난 뒤 같은 제한으로 새로 연결합니다. HTTP `/json/version` 응답이나 target 목록만으로 연결 성공을 판정하지 않습니다.
 
-실패하면 `CDP stage=attach status=failed duration_ms=... timeout_ms=... reason=...`을 기록합니다. `timeout_ms`는 실제 호출에 적용한 제한 시간이며, 사유는 Playwright의 `TimeoutError`일 때 `timeout`, 그 외에는 `other`입니다. 이어서 `scripts/cdp_preflight.py`의 별도 진단 프로세스를 **총 5초**까지만 실행한 뒤 `{"success": false, "error": "publish/cdp-attach-failed"}`로 중단합니다. 성공 로그에도 연결 단계와 호출 소요 시간을 기록합니다.
+실패하면 `CDP stage=attach status=failed duration_ms=... timeout_ms=... reason=...`을 기록합니다. `timeout_ms`는 실제 호출에 적용한 제한 시간입니다. `reason`에는 다음 고정 코드 중 하나만 남깁니다.
+
+| 코드 | 판정 기준 |
+| --- | --- |
+| `timeout` | 호출자가 지정한 Playwright `TimeoutError`입니다. 예외 문구보다 우선합니다. |
+| `chrome_init_refused` | Chrome이 브라우저 컨텍스트 관리를 지원하지 않아 초기화 중 `Browser.setDownloadBehavior` 요청을 거부했습니다. |
+| `transport_disconnected` | WebSocket 종료나 연결 재설정 등 전송 중단이 확인됐습니다. |
+| `http_rejected` | CDP 주소 조회 또는 WebSocket 핸드셰이크에서 HTTP 4xx·5xx 응답이 확인됐습니다. |
+| `other` | 문구가 모호하거나 알려진 형식과 일치하지 않거나 예외를 문자열로 변환할 수 없습니다. |
+
+사유는 진단에만 사용합니다. 연결을 재시도하지 않고 `scripts/cdp_preflight.py`의 별도 진단 프로세스를 **총 5초**까지만 실행한 뒤 `{"success": false, "error": "publish/cdp-attach-failed"}`로 중단합니다. 성공 로그에도 연결 단계와 호출 소요 시간을 기록합니다.
 
 - `/json/list` 조회는 최대 750ms, 응답 크기는 256KiB, 진단 대상은 목록 순서대로 최대 8개입니다. 초과 대상 수를 기록합니다.
 - 목록 조회에 실패하면 `stage=target_list status=unknown`에 조회 자체의 `duration_ms`와 고정 사유를 기록하고 대상 진단을 건너뜁니다. 사유는 `timeout`(전송 오류에 감싸진 시간 초과 포함), `transport_error`, `http_error`, `oversize`, `invalid_json`(디코딩 실패 포함), `invalid_shape`, `list_unavailable`(기타 오류) 중 하나입니다. attach와 목록 조회의 실패 소요 시간은 0~60000ms 정수로 제한합니다.
