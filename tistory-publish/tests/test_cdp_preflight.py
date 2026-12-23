@@ -88,21 +88,84 @@ class PreflightTests(unittest.TestCase):
         for error, reason, end, elapsed in [
                 (FakePlaywrightTimeout(details), 'timeout', 10.25, 250),
                 (FakePlaywrightTimeout(details), 'timeout', 81, 60000),
+                (FakePlaywrightTimeout('BrowserType.connect_over_cdp: WebSocket closed'), 'timeout', 10, 0),
                 (TimeoutError(details), 'other', 10.5, 500),
                 (lookalike(details), 'other', 10.125, 125),
                 (RuntimeError(details), 'other', 10, 0)]:
             with self.subTest(error=type(error), elapsed=elapsed):
-                chromium, logs = Mock(), []
-                chromium.connect_over_cdp.side_effect = error
-                with patch.object(cdp.time, 'monotonic', side_effect=[10, end]), \
-                        patch.object(cdp, 'run_diagnostics') as diag:
-                    with self.assertRaisesRegex(RuntimeError, '^publish/cdp-attach-failed$'):
-                        cdp.connect_preflight(chromium, 43210, 12345, logs.append,
-                                              playwright_timeout_error=FakePlaywrightTimeout)
-                chromium.connect_over_cdp.assert_called_once_with('http://127.0.0.1:43210', timeout=12345)
-                diag.assert_called_once_with(43210, logs.append)
-                self.assertEqual(logs, [f'CDP stage=attach status=failed duration_ms={elapsed} '
-                                        f'timeout_ms=12345 reason={reason}'])
+                self.assert_attach_reason(error, reason, timeout_type=FakePlaywrightTimeout,
+                                          end=end, elapsed=elapsed)
+
+    def assert_attach_reason(self, error, reason, *, timeout_type=None, end=10.25, elapsed=250):
+        chromium, logs = Mock(), []
+        chromium.connect_over_cdp.side_effect = error
+        with patch.object(cdp.time, 'monotonic', side_effect=[10, end]), \
+                patch.object(cdp, 'run_diagnostics') as diag:
+            with self.assertRaisesRegex(RuntimeError, '^publish/cdp-attach-failed$') as failure:
+                cdp.connect_preflight(chromium, 43210, 12345, logs.append,
+                                      playwright_timeout_error=timeout_type)
+        self.assertTrue(failure.exception.__suppress_context__)
+        chromium.connect_over_cdp.assert_called_once_with('http://127.0.0.1:43210', timeout=12345)
+        diag.assert_called_once_with(43210, logs.append)
+        self.assertEqual(logs, [f'CDP stage=attach status=failed duration_ms={elapsed} '
+                                f'timeout_ms=12345 reason={reason}'])
+
+    def test_attach_recognizes_only_primary_playwright_error(self):
+        endpoint = 'ws://USER_SENTINEL:PASS_SENTINEL@host/devtools/browser/ID_SENTINEL?token=TOKEN_SENTINEL'
+        call_log = f'\r\nCall log:\n  - <ws connecting> {endpoint}\n  - <ws disconnected> code=1006'
+        for reason, messages in [
+                ('chrome_init_refused', [
+                    'Protocol error (Browser.setDownloadBehavior): Browser context management is not supported',
+                    'Protocol error (Browser.setDownloadBehavior): Browser context management is not supported.']),
+                ('transport_disconnected', [
+                    'WebSocket closed', 'WebSocket disconnected', 'WebSocket connection closed',
+                    'WebSocket closed: 1006 (abnormal closure)', 'WebSocket disconnected code=1006',
+                    'WebSocket error: WebSocket is not open: readyState 3 (CLOSED)',
+                    'WebSocket error: WebSocket was closed before the connection was established',
+                    'WebSocket error: read ECONNRESET', 'socket hang up', 'Connection reset by peer',
+                    '[Errno 54] Connection reset by peer', 'Connection closed while reading from the driver']),
+                ('http_rejected', [
+                    'Unexpected status 403 when connecting to http://host/json/version/?key=KEY_SENTINEL.',
+                    'Unexpected status 502 when connecting to https://host/PATH_SENTINEL. '
+                    'This does not look like a DevTools server, try connecting via ws://.',
+                    f'WebSocket error: {endpoint} 403 Forbidden\nBODY_SENTINEL',
+                    'WebSocket error: wss://host/closed?token=ECONNRESET 403 Forbidden',
+                    'WebSocket error: Unexpected server response: 401',
+                    'server rejected WebSocket connection: HTTP 403',
+                    'WebSocket handshake rejected: HTTP 403',
+                    "Handshake status 403 Forbidden -+-+- {'set-cookie': 'COOKIE_SENTINEL'} -+-+- b'BODY_SENTINEL'"])]:
+            for index, message in enumerate(messages):
+                for prefix in ('', 'BrowserType.connect_over_cdp: '):
+                    with self.subTest(reason=reason, index=index, prefix=prefix):
+                        self.assert_attach_reason(RuntimeError(prefix + message + call_log), reason)
+
+    def test_attach_ambiguous_or_incidental_text_is_other(self):
+        for index, message in enumerate([
+                'Protocol error (Browser.setDownloadBehavior): Target closed',
+                'Protocol error (Browser.setDownloadBehavior): Browser context management is not supported..',
+                'Protocol error (Browser.setDownloadBehavior): Browser context management is not supported. SENTINEL',
+                'Protocol error (Browser.setDownloadBehavior): Browser context management is not supported here',
+                'Protocol error (Target.createBrowserContext): Browser context management is not supported',
+                'Browser context management is not supported',
+                'Target page, context or browser has been closed',
+                'WebSocket error: ws://host/403/closed?token=ECONNRESET#disconnected',
+                'Unexpected status 4030 when connecting to http://host/SENTINEL',
+                'Unexpected status 200 when connecting to http://host/SENTINEL',
+                'WebSocket error: Unexpected server response: 403 or connection reset',
+                'HTTP 403 Forbidden', 'timeout', 'Authorization: Bearer ECONNRESET',
+                'Cookie: error=WebSocket closed', 'token=Unexpected status 403 when connecting to http://host/',
+                'Unknown\nCall log:\n  - <ws disconnected> code=1006\nWebSocket closed',
+                'Unknown\nProtocol error (Browser.setDownloadBehavior): Browser context management is not supported',
+                'Unknown\nWebSocket error: Unexpected server response: 403']):
+            with self.subTest(index=index):
+                self.assert_attach_reason(RuntimeError('BrowserType.connect_over_cdp: ' + message), 'other')
+
+    def test_unprintable_attach_error_cannot_mask_failure(self):
+        class UnprintableError(Exception):
+            def __str__(self):
+                raise ValueError('FORMAT_SENTINEL')
+
+        self.assert_attach_reason(UnprintableError('ERROR_SENTINEL'), 'other')
 
     def test_operator_interrupts_propagate_at_attach_and_diagnostic(self):
         chromium = Mock()
