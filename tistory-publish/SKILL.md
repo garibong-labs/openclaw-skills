@@ -33,6 +33,8 @@ Tistory Open API 종료(2024.02) 이후 유일한 자동화 경로인 브라우�
 
 ## 구조
 
+Daum 브리핑을 먼저 공개하고 같은 글을 보강하는 전용 경로는 [Daum Post v1](README.md#daum-post-v1)을 참조합니다. 명시적으로 요청한 경우에만 `DAUM_PUBLISH_FIRST=1`과 전용 진입점을 사용합니다. `unknown`이면 재시도하거나 기존 발행기로 전환하지 않습니다.
+
 ```
 tistory-publish/
 ├── SKILL.md                     # 이 파일
