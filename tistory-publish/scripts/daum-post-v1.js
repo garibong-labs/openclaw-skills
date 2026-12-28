@@ -49,17 +49,18 @@
     return blocks(root);
   }
   if (input.op === 'managed') {
+    const leaf = input.category.split('/')[1];
     const anchors = [...document.querySelectorAll('li strong a[href]')];
     return anchors.map(a => {
       const row = a.closest('li');
       const meta = [...row.querySelectorAll('.txt_info,.txt_category,.txt_cate,time')]
-        .map(el => clean(el.textContent)).filter(Boolean);
+        .map(el => el.textContent.trim()).filter(Boolean);
       const dates = meta.map(t => t.match(/^(\d{4})[.\-/]\s*(\d{1,2})[.\-/]\s*(\d{1,2})(?:\.|\s|$)/))
         .filter(Boolean);
       if (dates.length !== 1 || meta.length < 2) throw Error('incomplete managed row');
       const [, y, m, d] = dates[0];
-      const daum = meta.some(t => /^(?:Daily-Life\s*\/\s*)?Daum-Trends$/.test(t));
-      if (!daum && row.textContent.includes('Daum-Trends')) throw Error('unclear category');
+      const daum = meta.some(t => t === leaf || t.split('/').map(s => s.trim()).join('/') === input.category);
+      if (!daum && row.textContent.includes(leaf)) throw Error('unclear category');
       return {url: a.href, title: a.textContent.trim(), day: y + m.padStart(2, '0') + d.padStart(2, '0'), daum};
     });
   }
@@ -79,8 +80,10 @@
     for (const opt of options) {
       const label = opt.textContent.trim();
       const child = /^-\s*/.test(label);
-      if (label === input.category || label.replace(/^-\s*/, '') === leaf) {
-        matches.push({opt, valid: label === input.category || (child && parent + '/' + leaf === input.category)});
+      const name = label.replace(/^-\s*/, '');
+      if (label.endsWith('/' + leaf) || name === leaf) {
+        matches.push({opt, valid: label === input.category ||
+          (child && name === leaf && parent + '/' + name === input.category)});
       }
       if (!child) parent = label;
     }

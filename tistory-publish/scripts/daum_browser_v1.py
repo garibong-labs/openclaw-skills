@@ -8,7 +8,6 @@ from urllib.parse import urljoin, urlsplit
 
 from cdp_owned_tab_cleanup import OwnedTabStatus, owned_page
 
-PORT = 18802
 HERE = Path(__file__).resolve().parent
 DOM = (HERE / 'daum-post-v1.js').read_text(encoding='utf-8')
 
@@ -36,11 +35,11 @@ def login_url(url):
 
 def save_matches(request, origin, post_id, title, slot):
     """Do not allow a blank-create request to escape from an edit tab."""
-    if request.method not in ('POST', 'PUT', 'PATCH'):
-        return False
-    match = re.fullmatch(re.escape(origin) + r'/manage/post(?:/([1-9][0-9]*))?(?:\.json)?',
-                         request.url)
-    if not match or (match[1] and match[1] != post_id):
+    if post_id is None:
+        if request.method != 'POST' or request.url != origin + '/manage/post.json':
+            return False
+    elif (not re.fullmatch('[1-9][0-9]{0,19}', post_id) or request.method != 'PUT'
+          or request.url != origin + '/manage/post/' + post_id + '.json'):
         return False
 
     def unique(pairs):
@@ -57,26 +56,27 @@ def save_matches(request, origin, post_id, title, slot):
             return False
         ids = [data[k] for k in ('id', 'postId', 'entryId') if k in data]
         if post_id is None:
-            return request.method == 'POST' and all(str(i) in ('0', '') or i is None for i in ids)
-        return bool(match[1] or ids) and all(str(i) == post_id for i in ids)
+            return all(str(i) in ('0', '') or i is None for i in ids)
+        return all(str(i) == post_id for i in ids)
     except (TypeError, ValueError, Conflict, RecursionError):
         return False
 
 
 @contextmanager
-def live_browser(q):
+def live_browser(q, port):
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as pw:
         # No probing other targets on failure. Only disconnect from shared Chrome.
-        browser = pw.chromium.connect_over_cdp(f'http://127.0.0.1:{PORT}', timeout=10000)
+        browser = pw.chromium.connect_over_cdp(f'http://127.0.0.1:{port}', timeout=10000)
         check(len(browser.contexts) == 1)
-        yield Browser(q, browser.contexts[0], pw.request)
+        yield Browser(q, browser.contexts[0], pw.request, port)
 
 
 class Browser:
-    def __init__(self, q, context, requests):
+    def __init__(self, q, context, requests, port):
         self.q = q
+        self.port = port
         self.context = context
         self.requests = requests
         self.origin = 'https://' + q['blog']
@@ -102,7 +102,9 @@ class Browser:
                     return route.abort()
                 return route.fulfill(response=response)
             return route.continue_()
-        if self.armed is page and not self.sent and not self.interrupted and page.url == self.editor_url(post_id):
+        if (self.armed is page and not self.sent and not self.interrupted
+                and self.q['action'] == ('create' if post_id is None else 'update')
+                and page.url == self.editor_url(post_id)):
             if save_matches(request, self.origin, post_id, self.q['title'], self.q['slot']):
                 self.sent = True
                 response = route.fetch(max_redirects=0, timeout=20000)
@@ -112,12 +114,19 @@ class Browser:
                 return route.fulfill(response=response)
         # Read-only tabs, autosaves, second submissions and unrecognized write
         # endpoints cannot send a post. Only the active enrichment tab may upload.
-        if self.enriching is page and request.method == 'POST' and parts.scheme == 'https':
-            if (parts.netloc == self.q['blog'] and parts.path in
-                    ('/manage/scrap', '/manage/attach.json', '/manage/post/attach.json')):
-                return route.continue_()
-            if self.q.get('media') and parts.netloc.endswith(('.kakaocdn.net', '.daumcdn.net')):
-                return route.continue_()
+        if (self.enriching is page and not self.interrupted and request.method == 'POST'
+                and parts.scheme == 'https'):
+            upload = (parts.netloc == self.q['blog'] and parts.path in
+                      ('/manage/scrap', '/manage/attach.json', '/manage/post/attach.json'))
+            cdn = (self.q.get('media') and parts.netloc.endswith(('.kakaocdn.net', '.daumcdn.net'))
+                   and not parts.path.startswith('/manage/'))
+            if upload or cdn:
+                # A 307/308 could otherwise replay the POST on an unrouted save endpoint.
+                response = route.fetch(max_redirects=0, timeout=30000)
+                if 300 <= response.status < 400:
+                    self.interrupted = True
+                    return route.abort()
+                return route.fulfill(response=response)
         if parts.path.startswith('/manage/post'):
             self.interrupted = True
         return route.abort()
@@ -125,7 +134,7 @@ class Browser:
     @contextmanager
     def tab(self):
         ownership = OwnedTabStatus()
-        with owned_page(self.context, PORT, ownership=ownership) as page:
+        with owned_page(self.context, self.port, ownership=ownership) as page:
             if not ownership.captured:
                 page.close()
                 raise Conflict()
@@ -167,7 +176,7 @@ class Browser:
         with self.tab() as page:
             self.navigate(page, self.manage_url)
             page.locator('li strong a[href]').first.wait_for(state='visible')
-            rows = page.evaluate(DOM, {'op': 'managed'})
+            rows = page.evaluate(DOM, {'op': 'managed', 'category': self.q['category']})
             check(page.url == self.manage_url and rows and len(rows) <= 100)
             seen = set()
             previous = None

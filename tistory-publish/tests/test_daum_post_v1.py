@@ -20,13 +20,17 @@ with patch.object(sys, 'path', [str(SCRIPTS)] + sys.path):
     import daum_browser_v1 as transport
 
 BLOG = 'fixture.tistory.com'
+CATEGORY = 'Examples/Briefing'
+PORT = 49151
+ENV = {'DAUM_PUBLISH_FIRST': '1', 'DAUM_TRENDS_TISTORY_BLOG': BLOG,
+       'DAUM_TRENDS_TISTORY_CATEGORY': CATEGORY, 'TISTORY_CDP_PORT': str(PORT)}
 DAY = datetime.now(adapter.KST).strftime('%Y%m%d')
 SLOT = DAY + '-1000'
 
 
 def request():
     return dict(version=1, slot=SLOT, action='create', title='브리핑', blog=BLOG,
-                category=adapter.CATEGORY, sections=[dict(rank=1, keyword='A & B',
+                category=CATEGORY, sections=[dict(rank=1, keyword='A & B',
                 text='본문 <b>문자</b>', links=[dict(title='출처 <1>', url='https://example.org/a?b=2&c=3')])])
 
 
@@ -44,7 +48,8 @@ class FakeBrowser:
         self.login = False
 
     @contextmanager
-    def connect(self, q):
+    def connect(self, q, port):
+        self.port = port
         self.connections += 1
         self.effects = False
         self.q = q
@@ -99,10 +104,9 @@ class AdapterTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         self.browser = FakeBrowser()
-        for mock in (patch.dict(os.environ, {'DAUM_PUBLISH_FIRST': '1'}),
+        for mock in (patch.dict(os.environ, ENV, clear=True),
                      patch.object(adapter, 'LOCK_DIR', self.root),
-                     patch.object(adapter, 'state_directory', return_value=self.root),
-                     patch.object(adapter, 'HOST_SHA256', adapter.sha(BLOG.encode()))):
+                     patch.object(adapter, 'state_directory', return_value=self.root)):
             mock.start()
             self.addCleanup(mock.stop)
 
@@ -114,7 +118,7 @@ class AdapterTests(unittest.TestCase):
         else:
             self.assertRegex(result['revision'], '^[a-f0-9]{64}$')
             self.assertEqual(result, dict(version=1, slot=q['slot'], status=status,
-                postId=result['postId'], url='https://' + BLOG + '/' + result['postId'],
+                postId=result['postId'], url='https://' + q['blog'] + '/' + result['postId'],
                 revision=result['revision']))
         return result
 
@@ -203,6 +207,10 @@ class AdapterTests(unittest.TestCase):
         q = self.update_request()
         self.browser.after_click = Mock(side_effect=TimeoutError())
         self.send(q, 'unknown')
+        pending = json.loads((self.root / (SLOT + '.json')).read_bytes())
+        self.assertIs(pending['pending'], True)
+        for record in (pending, pending['previous']):
+            self.assertEqual((record['blog'], record['category'], record['cdpPort']), (BLOG, CATEGORY, PORT))
         self.send(q, 'unknown')
         self.send(request(), 'unknown')
         self.assertEqual(self.browser.clicks, [None, '42'])
@@ -220,7 +228,7 @@ class AdapterTests(unittest.TestCase):
         self.send(request(), 'unknown')
 
     def test_malformed_and_wrong_target_rejected_without_browser(self):
-        for overrides in [dict(version=True), dict(blog='other.tistory.com'), dict(category='Daum-Trends'),
+        for overrides in [dict(version=True), dict(blog='other.tistory.com'), dict(category='Other/Briefing'),
                           dict(slot='20260230-1000'), dict(sections=[]), dict(title='\ud800'),
                           dict(title=' '), dict(action='edit'), dict(postId='1'), dict(html='<p>'),
                           dict(sections=request()['sections'] * 2), dict(media=[{}])]:
@@ -231,6 +239,75 @@ class AdapterTests(unittest.TestCase):
             q['sections'][0]['links'][0]['url'] = url
             self.send(q, 'not_submitted')
         self.assertEqual(self.browser.connections, 0)
+
+    def test_missing_or_invalid_wrapper_targets_never_reach_state_or_browser(self):
+        cases = {
+            'DAUM_TRENDS_TISTORY_BLOG': ('', 'tistory.com', 'a.b.tistory.com', 'fixture.example',
+                'https://' + BLOG, BLOG + ':443', BLOG + '/', BLOG + '.example', 'x@' + BLOG,
+                '-x.tistory.com', 'x-.tistory.com', 'a' * 64 + '.tistory.com', BLOG + '\n'),
+            'DAUM_TRENDS_TISTORY_CATEGORY': ('', 'a', 'a/', '/b', 'a/b/c', 'a/ ', ' a/b', 'a/\nb'),
+            'TISTORY_CDP_PORT': ('', '0', '65536', '-1', '+1', '01', ' 1', '1\n', '１２', '1.0',
+                                 '127.0.0.1:1234', 'http://example.org'),
+        }
+        for name, values in cases.items():
+            for value in (None,) + values:
+                with self.subTest(name=name, value=value), patch.dict(os.environ, ENV):
+                    q = request()
+                    if value is None:
+                        del os.environ[name]
+                    else:
+                        os.environ[name] = value
+                        if name != 'TISTORY_CDP_PORT':
+                            q['blog' if name.endswith('BLOG') else 'category'] = value
+                    self.send(q, 'not_submitted')
+        self.send(dict(request(), cdpPort=PORT), 'not_submitted')
+        adapter.state_directory.assert_not_called()
+        self.assertEqual(self.browser.connections, 0)
+
+    def test_alternate_wrapper_target_create_update_and_verify(self):
+        q = dict(request(), blog='test-2.tistory.com', category='테스트/뉴스 (A+B)')
+        os.environ.update(DAUM_TRENDS_TISTORY_BLOG=q['blog'], DAUM_TRENDS_TISTORY_CATEGORY=q['category'],
+                          TISTORY_CDP_PORT='65535')
+        self.send(request(), 'not_submitted')
+        created = self.send(q)
+        self.assertEqual(self.browser.port, 65535)
+        edit = dict(q, action='update', postId=created['postId'], revision=created['revision'])
+        edit['sections'][0]['text'] = '새 소식'
+        updated = self.send(edit)
+        del edit['sections']
+        self.assertEqual(self.send(dict(edit, action='verify', revision=updated['revision'])), updated)
+        self.assertEqual(self.browser.clicks, [None, '42'])
+
+    def test_receipt_target_mismatch_blocks_same_and_sibling_slot(self):
+        q = self.update_request()
+        path = self.root / (SLOT + '.json')
+        original = path.read_bytes()
+        for name, value in [('DAUM_TRENDS_TISTORY_BLOG', 'test-2.tistory.com'),
+                            ('DAUM_TRENDS_TISTORY_CATEGORY', 'Examples/Other'), ('TISTORY_CDP_PORT', '1')]:
+            with self.subTest(name=name), patch.dict(os.environ, {name: value}):
+                target = dict(blog=os.environ['DAUM_TRENDS_TISTORY_BLOG'],
+                              category=os.environ['DAUM_TRENDS_TISTORY_CATEGORY'])
+                edit = dict(q, **target)
+                self.send(edit, 'conflict')
+                del edit['sections']
+                self.send(dict(edit, action='verify'), 'conflict')
+                self.send(dict(request(), slot=DAY + '-1600', title='Other', **target), 'conflict')
+                self.assertEqual(path.read_bytes(), original)
+        legacy = json.loads(original)
+        del legacy['cdpPort']
+        adapter.write_receipt(path, legacy)
+        self.send(q, 'conflict')
+        self.assertEqual(self.browser.connections, 1)
+
+    def test_manual_test_blocks_create_and_update_even_with_opt_in(self):
+        with patch.dict(os.environ, {'DAUM_TRENDS_MANUAL_TEST': '1'}):
+            self.send(request(), 'not_submitted')
+        self.assertEqual(self.browser.connections, 0)
+        q = self.update_request()
+        with patch.dict(os.environ, {'DAUM_TRENDS_MANUAL_TEST': '1'}):
+            self.send(q, 'not_submitted')
+        self.assertEqual(self.browser.connections, 1)
+        self.assertEqual(self.browser.clicks, [None])
 
     def test_escaped_content_plain_create_and_enriched_update(self):
         body, _, cards = adapter.render(request(), {})
@@ -271,7 +348,14 @@ class AdapterTests(unittest.TestCase):
     def test_existing_lock_and_opt_in(self):
         with adapter.blog_lock(BLOG):
             self.send(request(), 'not_submitted')
+        with adapter.file_lock(self.root / (DAY + '.lock')):
+            self.send(request(), 'not_submitted')
+        raw = json.dumps(request()).encode()
+        result = adapter.execute(raw, ['--blog', BLOG], connect=self.browser.connect)
+        self.assertEqual(result, dict(version=1, status='not_submitted', slot=SLOT))
         os.environ['DAUM_PUBLISH_FIRST'] = '0'
+        self.send(request(), 'not_submitted')
+        del os.environ['DAUM_PUBLISH_FIRST']
         self.send(request(), 'not_submitted')
         self.assertEqual(self.browser.connections, 0)
 
@@ -286,8 +370,26 @@ class AdapterTests(unittest.TestCase):
 
 
 class TransportTests(unittest.TestCase):
+    def test_managed_reads_caller_category_and_uses_same_port_for_cleanup(self):
+        q = dict(request(), category='테스트/뉴스 (A+B)')
+        browser = transport.Browser(q, None, None, 65535)
+        page = Mock(url=browser.manage_url)
+        page.evaluate.return_value = [dict(url=browser.origin + '/42', title='fixture',
+                                           day='20240101', daum=True)]
+
+        @contextmanager
+        def fake_tab(context, port, *, ownership):
+            self.assertEqual(port, 65535)
+            ownership.captured = True
+            yield page
+            ownership.closed = True
+
+        with patch.object(transport, 'owned_page', fake_tab), patch.object(browser, 'navigate'):
+            self.assertEqual(browser.managed()[0]['id'], '42')
+        page.evaluate.assert_called_once_with(transport.DOM, {'op': 'managed', 'category': q['category']})
+
     def test_edit_url_never_accepts_blank_or_other_id(self):
-        browser = transport.Browser(dict(request(), action='update', postId='42'), None, None)
+        browser = transport.Browser(dict(request(), action='update', postId='42'), None, None, PORT)
         for post in [None, '41', '42/../', '42?type=post']:
             with self.assertRaises(adapter.Conflict):
                 browser.editor_url(post)
@@ -299,13 +401,14 @@ class TransportTests(unittest.TestCase):
         payload = dict(title=q['title'], visibility=20, content='<p>' + SLOT + '</p>', id=42)
         for delta, expected in [({}, True), ({'id': 0}, False), ({'id': None}, False),
                                 ({'id': 43}, False), ({'postId': 43}, False),
+                                ({'entryId': '041'}, False), ({'title': 'other'}, False),
                                 ({'visibility': 0}, False), ({'content': 'unrelated'}, False)]:
-            browser = transport.Browser(q, None, None)
+            browser = transport.Browser(q, None, None, PORT)
             page = Mock(url=browser.editor_url('42'))
             browser.armed = page
             route = Mock()
-            route.request.method = 'POST'
-            route.request.url = browser.origin + '/manage/post.json'
+            route.request.method = 'PUT'
+            route.request.url = browser.origin + '/manage/post/42.json'
             route.request.post_data = json.dumps(dict(payload, **delta))
             route.fetch.return_value.status = 200
             browser.editor_route(page, '42', route)
@@ -324,6 +427,7 @@ class TransportTests(unittest.TestCase):
         req = Mock(method='POST', url=origin + '/manage/post.json', post_data=json.dumps(payload))
         self.assertTrue(transport.save_matches(req, origin, None, 'title', SLOT))
         self.assertFalse(transport.save_matches(req, origin, '42', 'title', SLOT))
+        req.method = 'PUT'
         req.url = origin + '/manage/post/42.json'
         self.assertTrue(transport.save_matches(req, origin, '42', 'title', SLOT))
         self.assertFalse(transport.save_matches(req, origin, None, 'title', SLOT))
@@ -331,8 +435,66 @@ class TransportTests(unittest.TestCase):
         req.url = 'https://other.tistory.com/manage/post/42.json'
         self.assertFalse(transport.save_matches(req, origin, '42', 'title', SLOT))
 
+    def test_edit_rejects_create_and_aliases_even_with_matching_body_ids(self):
+        q = dict(request(), action='update', postId='42')
+        payload = dict(title=q['title'], visibility=20, content=SLOT, id=42, postId='42', entryId=42)
+        for method, path in [('POST', '/manage/post.json'), ('PUT', '/manage/post.json'),
+                             ('POST', '/manage/post/42.json'), ('PATCH', '/manage/post/42.json'),
+                             ('PUT', '/manage/post'), ('PUT', '/manage/post/42'),
+                             ('PUT', '/manage/post/43.json'), ('PUT', '/manage/post/042.json'),
+                             ('PUT', '/manage/post/42.json?x=1'), ('PUT', '/manage/post/42.json/')]:
+            with self.subTest(method=method, path=path):
+                browser = transport.Browser(q, None, None, PORT)
+                page = Mock(url=browser.editor_url('42'))
+                browser.armed = page
+                route = Mock(request=Mock(method=method, url=browser.origin + path,
+                                          post_data=json.dumps(payload)))
+                browser.editor_route(page, '42', route)
+                route.abort.assert_called_once()
+                route.fetch.assert_not_called()
+                route.continue_.assert_not_called()
+                self.assertTrue(browser.interrupted)
+                self.assertFalse(browser.sent)
+
+    def test_create_requires_exact_method_path_and_no_existing_id(self):
+        origin = 'https://' + BLOG
+        payload = dict(title='title', visibility='20', content=SLOT)
+        for method, path, body in [('PUT', '/manage/post.json', payload),
+                                   ('PATCH', '/manage/post.json', payload),
+                                   ('POST', '/manage/post', payload),
+                                   ('POST', '/manage/post/42.json', payload),
+                                   ('POST', '/manage/post.json?x=1', payload),
+                                   ('POST', '/manage/post.json', dict(payload, postId=42))]:
+            req = Mock(method=method, url=origin + path, post_data=json.dumps(body))
+            self.assertFalse(transport.save_matches(req, origin, None, 'title', SLOT))
+
+    def test_enrichment_cannot_redirect_post_to_create(self):
+        q = dict(request(), action='update', postId='42')
+        browser = transport.Browser(q, None, None, PORT)
+        page = Mock(url=browser.editor_url('42'))
+        browser.enriching = page
+        route = Mock(request=Mock(method='POST', url=browser.origin + '/manage/scrap'))
+        route.fetch.return_value = Mock(status=307, headers={'location': '/manage/post.json'})
+        browser.editor_route(page, '42', route)
+        route.fetch.assert_called_once_with(max_redirects=0, timeout=30000)
+        route.abort.assert_called_once()
+        route.continue_.assert_not_called()
+        self.assertTrue(browser.interrupted)
+
+    def test_enrichment_does_not_allow_create_even_with_media(self):
+        q = dict(request(), action='update', postId='42', media=[{'rank': 1}])
+        for host in (BLOG, 'fixture.kakaocdn.net'):
+            browser = transport.Browser(q, None, None, PORT)
+            page = Mock(url=browser.editor_url('42'))
+            browser.enriching = page
+            route = Mock(request=Mock(method='POST', url='https://' + host + '/manage/post.json'))
+            browser.editor_route(page, '42', route)
+            route.abort.assert_called_once()
+            route.fetch.assert_not_called()
+            route.continue_.assert_not_called()
+
     def test_first_hop_redirect_never_follows_blank_editor(self):
-        browser = transport.Browser(dict(request(), action='update', postId='42'), None, None)
+        browser = transport.Browser(dict(request(), action='update', postId='42'), None, None, PORT)
         for location, error in [('/manage/newpost/?type=post', RuntimeError),
                                 ('https://www.tistory.com/auth/login', adapter.LoginRequired)]:
             page, route = Mock(), Mock()
@@ -354,7 +516,7 @@ class TransportTests(unittest.TestCase):
         requests = Mock()
         client = requests.new_context.return_value
         client.get.return_value = Mock(status=302)
-        browser = transport.Browser(request(), None, requests)
+        browser = transport.Browser(request(), None, requests, PORT)
         with self.assertRaises(adapter.Conflict):
             browser.public('42')
         client.get.assert_called_once_with('https://' + BLOG + '/42', max_redirects=0, timeout=15000)

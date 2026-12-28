@@ -17,14 +17,13 @@ from urllib.parse import urlsplit
 
 from daum_browser_v1 import Conflict, LoginRequired, live_browser
 
-# Pin the caller-supplied public host without publishing an account mapping.
-HOST_SHA256 = '1624f9176ecd111237b3fb07be092985feeb4fe5bbe5c3358d831693aa9be32f'
-CATEGORY = 'Daily-Life/Daum-Trends'
 KST = timezone(timedelta(hours=9))
 HEX = re.compile('[0-9a-f]{64}')
 POST = re.compile('[1-9][0-9]{0,19}')
 SLOT = re.compile('[0-9]{8}-(1000|1600)')
 LIMIT = 256 * 1024
+# Pending updates include the target twice, once in the previous receipt.
+RECEIPT_LIMIT = 2 * LIMIT + 2048
 LOCK_DIR = Path('/tmp')
 
 
@@ -52,8 +51,8 @@ def unique(pairs):
     return obj
 
 
-def decode(raw):
-    require(len(raw) <= LIMIT)
+def decode(raw, limit=LIMIT):
+    require(len(raw) <= limit)
     return json.loads(raw.decode('utf-8'), object_pairs_hook=unique)
 
 
@@ -75,12 +74,24 @@ def validate_link(link):
                          r'[a-zA-Z]{2,63}(?::443)?', parts.netloc))
 
 
-def validate(q):
+def wrapper_target():
+    blog = os.environ['DAUM_TRENDS_TISTORY_BLOG']
+    category = os.environ['DAUM_TRENDS_TISTORY_CATEGORY']
+    port = os.environ['TISTORY_CDP_PORT']
+    require(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.tistory\.com', blog))
+    plain(category, LIMIT)
+    parts = category.split('/')
+    require(len(parts) == 2 and all(part and part == part.strip() for part in parts))
+    require(re.fullmatch('[1-9][0-9]{0,4}', port) and int(port) <= 65535)
+    return dict(blog=blog, category=category, cdpPort=int(port))
+
+
+def validate(q, target):
     fields = {'version', 'slot', 'action', 'blog', 'category', 'title'}
     require(type(q['version']) is int and q['version'] == 1)
     action = q['action']
     require(action in ('create', 'update', 'verify'))
-    require(sha(q['blog'].encode()) == HOST_SHA256 and q['category'] == CATEGORY)
+    require(q['blog'] == target['blog'] and q['category'] == target['category'])
     require(SLOT.fullmatch(q['slot']))
     datetime.strptime(q['slot'][:8], '%Y%m%d')
     plain(q['title'], 200)
@@ -169,10 +180,13 @@ def media_files(q, root):
     return result
 
 
-@contextmanager
 def blog_lock(blog):
-    fd = os.open(LOCK_DIR / f'tistory-publish-{blog}.lock',
-                 os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    return file_lock(LOCK_DIR / f'tistory-publish-{blog}.lock')
+
+
+@contextmanager
+def file_lock(path):
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
         info = os.fstat(fd)
         require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid())
@@ -185,7 +199,7 @@ def blog_lock(blog):
 def write_receipt(path, data):
     with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as stream:
         tmp = Path(stream.name)
-        json.dump(data, stream, sort_keys=True)
+        json.dump(data, stream, sort_keys=True, ensure_ascii=False)
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(tmp, path)
@@ -200,17 +214,17 @@ class Pending(Exception):
     pass
 
 
-def receipt(root, slot):
+def receipt(root, slot, target):
     try:
-        raw = read_file(root / (slot + '.json'), 4096, private=True)
+        raw = read_file(root / (slot + '.json'), RECEIPT_LIMIT, private=True)
     except FileNotFoundError:
         return None
-    record = decode(raw)
+    record = decode(raw, RECEIPT_LIMIT)
     if record.get('pending') is True:
         raise Pending()
-    guard(record.keys() == {'slot', 'blog', 'category', 'titleHash', 'postId', 'revision', 'bodyHash'})
-    guard(record['slot'] == slot and record['category'] == CATEGORY
-          and sha(record['blog'].encode()) == HOST_SHA256 and POST.fullmatch(record['postId'])
+    guard(record.keys() == {'slot', 'titleHash', 'postId', 'revision', 'bodyHash'} | target.keys())
+    guard(record['slot'] == slot and type(record['cdpPort']) is int
+          and all(record[k] == value for k, value in target.items()) and POST.fullmatch(record['postId'])
           and all(HEX.fullmatch(record[k]) for k in ('revision', 'titleHash', 'bodyHash')))
     return record
 
@@ -254,7 +268,7 @@ def render(q, files):
 
 
 def revision(q, post_id, snapshot):
-    return digest([1, q['blog'], CATEGORY, q['slot'], post_id, q['title'], snapshot])
+    return digest([1, q['blog'], q['category'], q['slot'], post_id, q['title'], snapshot])
 
 
 def check_existing(browser, q, record):
@@ -276,7 +290,7 @@ def check_create(browser, q, sibling):
     return {r['id'] for r in rows}
 
 
-def publish(browser, q, root, record, sibling, files):
+def publish(browser, q, root, record, sibling, files, target):
     creating = q['action'] == 'create'
     post_id = q.get('postId')
     if creating:
@@ -287,7 +301,7 @@ def publish(browser, q, root, record, sibling, files):
             return record
     body, blocks, cards = render(q, files)
     path = root / (q['slot'] + '.json')
-    intent = {'pending': True, 'slot': q['slot'], 'postId': post_id, 'previous': record}
+    intent = dict(target, pending=True, slot=q['slot'], postId=post_id, previous=record)
     with browser.editor(post_id) as page:
         baseline = None
         if not creating:
@@ -321,7 +335,7 @@ def publish(browser, q, root, record, sibling, files):
         saved = browser.snapshot(page, post_id)
         guard(saved == staged)
     guard(browser.public(post_id) == blocks)
-    result = dict(slot=q['slot'], blog=q['blog'], category=CATEGORY, titleHash=digest(q['title']),
+    result = dict(target, slot=q['slot'], titleHash=digest(q['title']),
                   postId=post_id, revision=revision(q, post_id, saved), bodyHash=digest(blocks))
     write_receipt(path, result)
     return result
@@ -335,21 +349,24 @@ def execute(raw, args, *, connect=live_browser):
         q = decode(raw)
         if isinstance(q, dict) and isinstance(q.get('slot'), str) and SLOT.fullmatch(q['slot']):
             slot = q['slot']
-        validate(q)
-        require(not args and os.environ.get('DAUM_PUBLISH_FIRST') == '1')
-        with blog_lock(q['blog']):
-            root = state_directory()
-            old = receipt(root, slot)
+        require(not args and os.environ.get('DAUM_PUBLISH_FIRST') == '1'
+                and os.environ.get('DAUM_TRENDS_MANUAL_TEST') != '1')
+        target = wrapper_target()
+        validate(q, target)
+        root = state_directory()
+        # Both slots share a private namespace even across different blog locks.
+        with blog_lock(target['blog']), file_lock(root / (slot[:8] + '.lock')):
+            old = receipt(root, slot, target)
             sibling = None
             if q['action'] == 'create':
                 guard(old is None)
-                sibling = receipt(root, slot[:9] + ('1600' if slot.endswith('1000') else '1000'))
+                sibling = receipt(root, slot[:9] + ('1600' if slot.endswith('1000') else '1000'), target)
             else:
                 guard(old and old['postId'] == q['postId'] and old['revision'] == q['revision']
                       and old['titleHash'] == digest(q['title']))
             files = media_files(q, root)
-            with connect(q) as browser:
-                result = publish(browser, q, root, old, sibling, files)
+            with connect(q, target['cdpPort']) as browser:
+                result = publish(browser, q, root, old, sibling, files, target)
         post_id = result['postId']
         return dict(version=1, status='public', slot=slot, postId=post_id,
                     url=f'https://{q["blog"]}/{post_id}', revision=result['revision'])
