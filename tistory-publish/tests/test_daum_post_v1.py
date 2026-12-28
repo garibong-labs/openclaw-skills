@@ -370,12 +370,12 @@ class AdapterTests(unittest.TestCase):
 
 
 class TransportTests(unittest.TestCase):
-    def test_managed_reads_caller_category_and_uses_same_port_for_cleanup(self):
-        q = dict(request(), category='테스트/뉴스 (A+B)')
-        browser = transport.Browser(q, None, None, 65535)
+    @contextmanager
+    def managed_page(self, initial):
+        browser = transport.Browser(dict(request(), category='테스트/뉴스 (A+B)'), None, None, 65535)
         page = Mock(url=browser.manage_url)
-        page.evaluate.return_value = [dict(url=browser.origin + '/42', title='fixture',
-                                           day='20240101', daum=True)]
+        page.goto.return_value = Mock(status=200, url=browser.manage_url)
+        page.wait_for_function.return_value.json_value.return_value = initial
 
         @contextmanager
         def fake_tab(context, port, *, ownership):
@@ -384,9 +384,159 @@ class TransportTests(unittest.TestCase):
             yield page
             ownership.closed = True
 
-        with patch.object(transport, 'owned_page', fake_tab), patch.object(browser, 'navigate'):
+        with patch.object(transport, 'owned_page', fake_tab):
+            yield browser, page
+
+    def test_managed_reads_caller_category_and_uses_same_port_for_cleanup(self):
+        with self.managed_page('rows') as (browser, page):
+            page.evaluate.return_value = [dict(url=browser.origin + '/42', title='fixture',
+                                               day='20240101', daum=True)]
             self.assertEqual(browser.managed()[0]['id'], '42')
-        page.evaluate.assert_called_once_with(transport.DOM, {'op': 'managed', 'category': q['category']})
+        page.locator.return_value.first.wait_for.assert_called_once_with(state='visible')
+        page.evaluate.assert_called_once_with(transport.DOM, {'op': 'managed', 'category': browser.q['category']})
+
+    def test_managed_first_post_requires_settled_empty_at_exact_url(self):
+        with self.managed_page('empty') as (browser, page):
+            page.evaluate.return_value = 'empty'
+            self.assertEqual(adapter.check_create(browser, browser.q, None), set())
+        probe = {'op': 'managedReady', 'url': 'https://' + BLOG + '/manage/posts/'}
+        page.wait_for_function.assert_called_once_with(transport.DOM, arg=probe, polling=100)
+        self.assertEqual(page.evaluate.call_count, 5)
+        for call in page.evaluate.call_args_list:
+            self.assertEqual(call.args, (transport.DOM, probe))
+        self.assertEqual(page.wait_for_timeout.call_count, 5)
+        page.locator.assert_not_called()
+
+    def test_managed_timeout_missing_or_unstable_evidence_never_means_empty(self):
+        with self.managed_page(None) as (browser, page):
+            page.wait_for_function.side_effect = TimeoutError()
+            with self.assertRaises(TimeoutError):
+                browser.managed()
+            page.evaluate.assert_not_called()
+        for missing in (False, None, [], 0, True, 'loading'):
+            with self.subTest(missing=missing), self.managed_page('empty') as (browser, page):
+                page.evaluate.side_effect = ['empty', 'empty', missing, 'empty', 'empty']
+                with self.assertRaises(adapter.Conflict):
+                    browser.managed()
+        with self.managed_page('empty') as (browser, page):
+            def filtered(*args):
+                page.url += '?page=2'
+                return 'empty'
+            page.evaluate.side_effect = filtered
+            with self.assertRaises(adapter.Conflict):
+                browser.managed()
+
+    def test_managed_late_row_still_checks_completeness_and_duplicate_title(self):
+        with self.managed_page('empty') as (browser, page):
+            row = dict(url=browser.origin + '/42', title=browser.q['title'], day=DAY, daum=False)
+            page.evaluate.side_effect = ['empty', 'rows', [row], True]
+            with self.assertRaises(adapter.Conflict):
+                adapter.check_create(browser, browser.q, None)
+            page.locator.return_value.first.wait_for.assert_called_once_with(state='visible')
+            page.evaluate.assert_called_with(transport.DOM, {'op': 'completeList', 'count': 1})
+
+    def test_managed_after_submit_still_waits_for_a_real_row(self):
+        with self.managed_page('empty') as (browser, page):
+            browser.sent = True
+            page.locator.return_value.first.wait_for.side_effect = TimeoutError()
+            with self.assertRaises(TimeoutError):
+                browser.managed()
+            page.wait_for_function.assert_not_called()
+            page.evaluate.assert_not_called()
+
+    def test_managed_vanished_hidden_or_truncated_rows_do_not_become_empty(self):
+        with self.managed_page('rows') as (browser, page):
+            page.locator.return_value.first.wait_for.side_effect = TimeoutError()
+            with self.assertRaises(TimeoutError):
+                browser.managed()
+            page.evaluate.assert_not_called()
+        for rows in ([], [dict(url='https://' + BLOG + '/42', title='other', day=DAY, daum=True)]):
+            with self.managed_page('rows') as (browser, page):
+                page.evaluate.side_effect = [rows, False]
+                with self.assertRaises(adapter.Conflict):
+                    browser.managed()
+
+    def test_managed_dom_requires_visible_unfiltered_zero_and_explicit_empty_notice(self):
+        # Run the actual page predicate against synthetic selector results. No browser or npm packages.
+        script = r"""
+const assert = require('node:assert/strict');
+const source = require('node:fs').readFileSync(0, 'utf8');
+const url = process.argv[1];
+function scope(entries) {
+  return {
+    querySelectorAll(css) {
+      const selectors = css.split(',');
+      return entries.filter(el => el.selectors.some(s => selectors.includes(s)));
+    },
+    querySelector(css) { return this.querySelectorAll(css)[0] || null; }
+  };
+}
+function element(selectors, text, parents = []) {
+  return {
+    selectors, innerText: text, textContent: text,
+    closest: css => scope(parents).querySelector(css),
+    getBoundingClientRect: () => ({width: 40, height: 15}),
+    checkVisibility: () => true
+  };
+}
+function probe(change = () => {}) {
+  const location = {href: url};
+  const panel = element(['main'], '글 관리 0\n등록된 글이 없습니다.');
+  const title = element(['.tit_cont'], '글 관리 0', [panel]);
+  const total = element(['.tit_cont .txt_count', '.txt_count'], '0', [title]);
+  const notice = element(['p'], '등록된 글이 없습니다.', [panel]);
+  const items = [title, total, notice];
+  const document = {readyState: 'complete'};
+  change({location, document, title, panel, total, notice, items});
+  Object.assign(panel, scope(items));
+  Object.assign(document, scope([panel, ...items]));
+  const evaluate = require('node:vm').runInNewContext(source, {document, location});
+  return evaluate({op: 'managedReady', url});
+}
+assert.equal(probe(), 'empty');
+assert.equal(probe(({total}) => total.selectors = ['.tit_cont .txt_num', '.txt_num']), 'empty');
+assert.equal(probe(({panel}) => panel.innerText += '\n글쓰기 전체 선택 변경 보기 검색'), 'empty');
+assert.equal(probe(({items}) => items.push(element(['li strong a[href]']))), 'rows');
+for (const change of [
+  ({location}) => location.href += '?category=1',
+  ({location}) => location.href += '#search',
+  ({document}) => document.readyState = 'interactive',
+  ({items}) => items.splice(1, 1),
+  ({items}) => items.pop(),
+  ({title}) => title.innerText = '댓글 관리 0',
+  ({title}) => title.textContent = '글 관리 0 / 3',
+  ({panel}) => panel.selectors = [],
+  ({notice}) => notice.innerText = '검색 결과가 없습니다.',
+  ({notice}) => notice.innerText = '불러오는 중',
+  ({items, notice}) => items.push(notice),
+  ({items}) => items.push(element(['.tit_cont .txt_num', '.txt_num'], '0')),
+  ({items}) => items.push(element(['.txt_count'], '3')),
+  ({total}) => total.textContent = '0 4',
+  ({total}) => total.innerText = '',
+  ({total}) => total.checkVisibility = () => false,
+  ({notice}) => notice.getBoundingClientRect = () => ({width: 0, height: 0}),
+  ({title}) => title.checkVisibility = () => false,
+  ({items}) => items.push({selectors: ['input[type="search"]'], value: 'restricted'}),
+  ({items}) => items.push({selectors: ['input[name="category"]'], value: '7'}),
+  ({items}) => items.push({selectors: ['select'], tagName: 'SELECT', value: 'private'}),
+  ({items}) => items.push({selectors: ['a[href]'], pathname: '/42', search: ''}),
+  ({items}) => items.push({selectors: ['a[href]'], pathname: '/', search: '?page=2'})
+]) assert.equal(probe(change), false, String(change));
+for (const value of ['1', '00', '0/5', '0개', '']) {
+  assert.equal(probe(({total}) => total.textContent = total.innerText = value), false, value);
+}
+for (const selector of ['li', 'tr', '.item_post', '[class*="paging"]', '[rel="next"]', '.pagination',
+                        '[aria-current="page"]', '.filter_on', '.search_on', '[aria-selected="true"]',
+                        'progress', '[aria-busy="true"]', '[role="alert"]',
+                        '[role="progressbar"]', '[class*="loading"]', '[class*="error"]', '.spinner']) {
+  assert.equal(probe(({items}) => items.push(element([selector]))), false, selector);
+}
+for (const text of ['로딩 중', '오류가 발생했습니다', '전체 2건', '검색 결과', '비공개', '다음 페이지']) {
+  assert.equal(probe(({panel}) => panel.innerText += '\n' + text), false, text);
+}
+"""
+        subprocess.run(['node', '-e', script, 'https://' + BLOG + '/manage/posts/'],
+                       input=transport.DOM, text=True, check=True, timeout=10)
 
     def test_edit_url_never_accepts_blank_or_other_id(self):
         browser = transport.Browser(dict(request(), action='update', postId='42'), None, None, PORT)

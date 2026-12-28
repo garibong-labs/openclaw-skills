@@ -172,9 +172,26 @@ class Browser:
         check(response and response.status == 200 and response.url == page.url == url
               and not redirects and not self.interrupted)
 
+    def _confirmed_empty(self, page):
+        probe = {'op': 'managedReady', 'url': self.manage_url}
+        state = page.wait_for_function(DOM, arg=probe, polling=100).json_value()
+        check(page.url == self.manage_url and state in ('empty', 'rows'))
+        # An initial zero can precede the async list response. Require the
+        # same positive evidence at each sample over half a second.
+        for _ in range(5):
+            if state == 'rows':
+                return False
+            page.wait_for_timeout(100)
+            state = page.evaluate(DOM, probe)
+            check(page.url == self.manage_url and state in ('empty', 'rows'))
+        return state == 'empty'
+
     def managed(self):
         with self.tab() as page:
             self.navigate(page, self.manage_url)
+            # After submission we still need a real row to identify the saved post.
+            if self.q['action'] == 'create' and not self.sent and self._confirmed_empty(page):
+                return []
             page.locator('li strong a[href]').first.wait_for(state='visible')
             rows = page.evaluate(DOM, {'op': 'managed', 'category': self.q['category']})
             check(page.url == self.manage_url and rows and len(rows) <= 100)

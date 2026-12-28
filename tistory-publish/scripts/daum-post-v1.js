@@ -48,6 +48,61 @@
       one(doc, '.tt_article_useless_p_margin') : one(doc, '.contents_style');
     return blocks(root);
   }
+  if (input.op === 'managedReady') {
+    if (location.href !== input.url) return false;
+    if (document.querySelector('li strong a[href]')) return 'rows';
+    if (document.readyState !== 'complete') return false;
+
+    // The nonempty list's completeness hint alone cannot prove zero posts.
+    // Bind the sole total and the explicit empty notice to the same posts panel.
+    const visible = el => {
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0 && !el.closest('[hidden],[aria-hidden="true"],[inert]') &&
+        el.checkVisibility({checkOpacity: true, checkVisibilityCSS: true});
+    };
+    const counts = document.querySelectorAll('.tit_cont .txt_count,.tit_cont .txt_num');
+    if (counts.length !== 1 || !visible(counts[0]) || clean(counts[0].innerText) !== '0' ||
+        clean(counts[0].textContent) !== '0') return false;
+    const title = counts[0].closest('.tit_cont');
+    const panel = title.closest('#mArticle,main,[role="main"]') || title.closest('.wrap_cont,.cont_post');
+    const postsHeading = /^글\s*관리\s*0$/u;
+    if (!panel || !visible(title) || !postsHeading.test(clean(title.innerText)) ||
+        !postsHeading.test(clean(title.textContent)) ||
+        panel.querySelectorAll('.tit_cont').length !== 1 ||
+        panel.querySelectorAll('.txt_count,.txt_num').length !== 1) return false;
+    const notices = [...panel.querySelectorAll('p,.txt_empty,.txt_none,.txt_nodata,.no_data')]
+      .filter(el => /^(?:아직 )?(?:등록된|작성된|작성한) 글이 없습니다\.?$/u.test(clean(el.innerText)));
+    if (notices.length !== 1 || !visible(notices[0])) return false;
+
+    // Unrecognized status text can be a filter, an error, or another total.
+    // Allow only neutral toolbar labels besides the heading and empty notice.
+    const text = clean(panel.innerText);
+    const heading = clean(title.innerText);
+    const message = clean(notices[0].innerText);
+    if (!text.includes(heading) || !text.includes(message)) return false;
+    const extra = clean(text.replace(heading, ' ').replace(message, ' '));
+    const toolbar = ['글쓰기', '전체', '선택', '변경', '보기', '전체보기', '검색'];
+    if (extra && extra.split(' ').some(label => !toolbar.includes(label))) return false;
+
+    // Reject even partial rows and pagination if the anchor selector drifted.
+    if (panel.querySelector('li,tr,[role="row"],article,.item_post,.txt_category,.txt_cate,time,' +
+        '[rel="next"],[rel="prev"],[aria-current="page"],[class*="paging"],.pagination,.btn_more,' +
+        '.filter_on,.search_on,[aria-pressed="true"],[aria-selected="true"],input:checked') ||
+        document.querySelector('progress,[aria-busy="true"],[role="progressbar"],[role="alert"],' +
+          '[class*="loading"],.loader,.spinner,.skeleton,[class*="error"]')) {
+      return false;
+    }
+    for (const link of panel.querySelectorAll('a[href]')) {
+      if (/^\/(?:[0-9]+|entry\/|manage\/newpost\/[0-9]|manage\/posts\/)/u.test(link.pathname) ||
+          /[?&]page=/u.test(link.search)) return false;
+    }
+    const fields = panel.querySelectorAll('input[type="search"],input[type="text"],input:not([type]),' +
+      'input[name="category"],input[name="keyword"],input[name="filter"],select');
+    for (const field of fields) {
+      if (field.value.trim() && !(field.tagName === 'SELECT' && field.value === 'all')) return false;
+    }
+    return 'empty';
+  }
   if (input.op === 'managed') {
     const leaf = input.category.split('/')[1];
     const anchors = [...document.querySelectorAll('li strong a[href]')];
