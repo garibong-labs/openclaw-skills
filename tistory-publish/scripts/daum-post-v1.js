@@ -125,9 +125,30 @@
   }
 
   if (location.href !== input.url) return null;
+  // A textarea's textContent is its initial text, even after the user clears it.
+  const currentTitle = el => el.tagName === 'TEXTAREA' ? el.value : el.textContent.trim();
+  if (input.op === 'existingReady') {
+    return Boolean(currentTitle(one(document, '#post-title-inp')).trim() &&
+      window.tinymce?.activeEditor?.getBody()?.textContent.trim());
+  }
   const category = one(document, '#category-btn');
   const leaf = input.category.split('/')[1];
-  const selected = () => [input.category, leaf].includes(category.textContent.trim());
+  const selected = () => {
+    // Never strip a literal suffix. Only the editor's separate caret is UI text.
+    const [label, caret, extra] = category.childNodes;
+    if (!label || extra) return false;
+    if (caret) {
+      const part = (node, expected, other) => node.tagName === 'I' &&
+        node.classList.contains(expected) && !node.classList.contains(other) &&
+        node.childNodes.length === 1 && node.childNodes[0].nodeType === 3;
+      if (category.getAttribute('role') !== 'combobox' ||
+          category.getAttribute('aria-controls') !== 'category-list' ||
+          !part(label, 'mce-txt', 'mce-caret') || !part(caret, 'mce-caret', 'mce-txt') ||
+          caret.textContent !== '더보기') return false;
+    } else if (label.nodeType !== 3) return false;
+    const value = label.textContent.trim();
+    return value !== '카테고리' && (value === input.category || value === leaf);
+  };
   if (input.op === 'category') {
     const options = [...document.querySelectorAll('[role=option]')];
     const matches = [];
@@ -153,22 +174,27 @@
   if (!editor?.initialized || !selected()) return null;
   if (input.op === 'prepare') {
     if (input.creating) {
-      if (title.textContent.trim() || editor.getBody().textContent.trim() ||
+      if (currentTitle(title) || editor.getBody().textContent.trim() ||
           editor.getBody().querySelector('img,figure,a,iframe,table')) return false;
-      title.textContent = input.title;
+      if (title.tagName === 'TEXTAREA') {
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+        setter.call(title, input.title);
+      } else {
+        title.textContent = input.title;
+      }
       title.dispatchEvent(new Event('input', {bubbles: true}));
     } else if (editor.getContent() !== input.baseline.html ||
                JSON.stringify(tags()) !== JSON.stringify(input.baseline.tags)) {
       return false;
     }
-    if (title.textContent.trim() !== input.title) return false;
+    if (currentTitle(title) !== input.title) return false;
     editor.setContent(input.body);
     editor.setDirty(true);
     editor.fire('change');
     editor.save();
     return true;
   }
-  if (title.textContent.trim() !== input.title) return null;
+  if (currentTitle(title) !== input.title) return null;
   const snapshot = {
     html: editor.getContent(),
     blocks: blocks(editor.getBody()),
