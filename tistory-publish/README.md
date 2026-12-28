@@ -150,6 +150,39 @@ node tistory-publish/tests/test_mk_article_image_helpers.js
 
 `MK_STAGE2_DIR` 미지정 시 외부 통합 테스트만 skip하고 stdlib 계약 테스트는 실행합니다. 합성 fixture는 생성 성공 형식의 sidecar를 직접 구성하며 engine/provider/CDP/실제 업로드/공개 fetch를 실행하지 않습니다. 테스트 캐시는 저장소 밖에 둡니다.
 
+## Daum Post v1
+
+비공개 래퍼에서만 사용하는 공개 발행 경로입니다. 기존 `publish-post.sh`, `daum-trends` 프리셋과 로그인 절차는 바뀌지 않습니다. 래퍼에서 아래 세 환경 변수를 모두 설정하고 내보낸 뒤 실행합니다. **실제 발행·수정이 가능**합니다. 명령행 인자 없이 UTF-8 JSON 객체 하나를 표준 입력으로 전달합니다.
+
+- `DAUM_TRENDS_TISTORY_BLOG`는 `tistory.com` 바로 아래의 단일 호스트입니다. 하위 도메인은 영문 소문자·숫자·하이픈 1~63자이며 양 끝은 영문 또는 숫자여야 합니다. 스킴·경로·포트는 허용하지 않습니다.
+- `DAUM_TRENDS_TISTORY_CATEGORY`는 `상위/하위` 형식입니다. 두 이름 모두 빈 문자열이나 앞뒤 공백을 허용하지 않습니다.
+- `TISTORY_CDP_PORT`는 1~65535 범위의 십진 정수입니다. 부호·공백·앞자리 0 없이 지정합니다. 연결과 탭 정리 모두 해당 포트의 `127.0.0.1`만 사용합니다.
+
+```bash
+export DAUM_TRENDS_TISTORY_BLOG DAUM_TRENDS_TISTORY_CATEGORY TISTORY_CDP_PORT
+DAUM_PUBLISH_FIRST=1 python3 tistory-publish/scripts/daum-post-v1.py < request.json
+```
+
+- 세 값에 기본값이나 대체 대상은 없습니다. 환경 변수가 없거나 유효하지 않거나, 요청의 `blog`·`category`가 환경과 정확히 일치하지 않으면 브라우저 연결 전에 중단합니다. `DAUM_TRENDS_MANUAL_TEST=1`이면 발행을 명시적으로 허용했어도 실행하지 않습니다. 해당 블로그에 로그인된 Chrome과 Python Playwright가 필요합니다. 비밀번호를 읽거나 로그인을 시도하지 않습니다.
+- 공통 필드는 `version`(정수 1), `action`, `blog`(호스트), `category`, `slot`(KST 기준 `YYYYMMDD-1000` 또는 `YYYYMMDD-1600`), `title`입니다. 제목은 200자까지이며 앞뒤 공백을 허용하지 않습니다. 입력은 최대 256 KiB입니다.
+- `create`와 `update`는 `sections` 1~3개를 받습니다. 예를 들어 한 항목은 `{"rank":1,"keyword":"키워드","text":"설명","links":[{"title":"출처","url":"https://example.org/news"}]}`입니다. 1~3위의 정수 순위를 오름차순으로 한 번씩 사용합니다. 본문은 항목당 16,000자, 링크는 10개까지입니다. HTML은 문자로 표시합니다. 출처는 HTTPS 일반 링크로 넣고, 수정할 때 항목당 중복되지 않는 첫 `https://v.daum.net/v/영숫자ID`에 한해 네이티브 카드도 생성합니다.
+- `media`는 생략하거나 빈 배열로 둘 수 있습니다. 항목마다 `rank`(본문 순위 또는 만화 4), `path`(절대 경로), `sha256`(소문자 64자리)을 지정합니다. 실행 사용자 홈의 `~/.daum-post-v1/media/` 바로 아래에 있는 본인 소유 일반 파일만 허용합니다. 상태·미디어 디렉터리는 각각 0700, 파일은 그룹·기타 쓰기 금지이며 링크는 허용하지 않습니다. JPEG·PNG·WebP 확장자, 헤더, 파일당 8 MiB 한도와 해시를 검사한 바이트만 전달합니다. 전체 이미지 디코딩 검사는 하지 않습니다.
+- `update`와 `verify`는 직전 성공의 `postId`(양의 십진 문자열), `revision`(소문자 SHA-256)을 추가하고 슬롯과 제목을 유지합니다. `update`는 본문 전체를 교체하므로 유지할 이미지와 출처도 다시 전달합니다. `verify`는 본문·미디어 필드 없이 조회만 합니다. 수정과 검증은 빈 편집기를 열지 않습니다.
+
+성공 시 종료 코드 0과 함께 `version`, `status="public"`, `slot`, `postId`, 숫자 주소 `url`, `revision`을 JSON 한 줄로 반환합니다. 실패 시 0이 아닌 코드와 `version`, `status`, `slot`만 반환합니다. 슬롯을 읽을 수 없으면 빈 문자열을 사용합니다. `auth_required`는 제출 전 확인된 로그인 이동, `not_submitted`는 미제출, `conflict`는 대상·중복·내용 등 검증 실패입니다. **`unknown`이면 자동 재발행하거나 다른 발행기로 재시도하지 마세요.** 관리 목록과 공개 글, 편집기 및 영수증을 운영자가 대조해야 합니다.
+
+### 안전장치와 호환 한계
+
+- 기존 블로그 잠금과 영수증 디렉터리의 날짜별 잠금을 즉시 획득해야 합니다. 생성은 KST 당일 두 슬롯만 허용합니다. 저장 전 관리 목록 첫 페이지에서 같은 제목과 당일 카테고리 글을 두 번 확인합니다. 다른 슬롯의 영수증으로 설명할 수 없는 당일 글, 불완전한 날짜 범위는 차단합니다. 이전 페이지 전체를 검색하지 않습니다.
+- 첫 글을 생성하려면 검색·필터가 없는 정확한 `/manage/posts/` 화면에서 ‘글 관리’의 총 글 수 0과 ‘등록된 글이 없습니다.’ 등의 안내가 함께 보여야 합니다. 0.5초간 반복 확인하며 로딩·오류·페이지 이동 표시나 알 수 없는 문구가 있으면 빈 목록으로 인정하지 않습니다. 제출 후에는 실제 글 행을 확인해야 합니다.
+- 사용자 홈은 OS 계정 정보로 결정합니다. `~/.daum-post-v1/<slot>.json`에 업로드·카드 생성 또는 제출 전에 대기 상태를 원자적으로 기록하고, 저장 후 편집기와 쿠키 없는 공개 HTML을 확인한 뒤 성공 영수증으로 교체합니다. 대기 상태에서는 해당 슬롯을 자동 복구하지 않습니다. 영수증 없는 과거 글은 인수하지 않습니다.
+- 수정 전과 제출 직전에 새 편집기로 제목·카테고리·본문 HTML·태그와 기존 리비전을 대조합니다. 서버가 원자적인 조건부 저장 기능을 제공한다는 보장은 없어 마지막 조회와 저장 사이의 동시 편집까지 막을 수 없습니다. 실행 중 같은 글을 수동 변경하지 마세요.
+- 같은 날짜의 영수증을 사용할 때 블로그·카테고리·CDP 포트가 모두 환경과 일치해야 합니다. 포트가 기록되지 않은 기존 성공 영수증도 자동으로 인수하지 않습니다.
+- 생성은 같은 블로그의 `POST /manage/post.json`, 수정은 `PUT /manage/post/<postId>.json`만 허용합니다. 수정 시 경로의 글 번호가 정확히 일치해야 하며 JSON에 포함된 모든 글 번호도 대조합니다. 본문에 글 번호가 있어도 생성 주소로 수정 요청을 보내지 않습니다. 업로드·카드 생성 요청의 리디렉션도 차단합니다.
+- 실제 사이트 접속 없이 합성 테스트만 수행했습니다. 관리 목록의 날짜·카테고리 표기, 고유한 카테고리 계층, TinyMCE, 공개 라디오 값 20과 공개 발행 버튼, JSON 저장 요청의 제목·본문·공개 값, 저장 후 `/manage/posts/` 이동을 전제로 합니다. 이미지 업로드 주소, 카드 구조, 공개 스킨의 `og:title`과 본문 컨테이너, HTML 재직렬화·캐시 차이로도 중단할 수 있습니다. 일반 발행기의 로그인 복구·OG 폴백은 사용하지 않습니다.
+
+오프라인 검사는 저장소 루트에서 `python3 -B -m unittest tistory-publish/tests/test_daum_post_v1.py -v`로 실행합니다. 합성 관리 화면 검사에는 Node.js가 필요합니다.
+
 ## Daum Trends preset
 
 `daum-trends` preset is intentionally target-agnostic. It only supplies Daum Trends content defaults such as tags. The caller or wrapper must pass `--blog` and `--category` explicitly.
