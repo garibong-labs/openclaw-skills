@@ -229,8 +229,7 @@ class Browser:
             page.wait_for_function("""() => window.tinymce?.activeEditor?.initialized &&
                 tinymce.activeEditor.getBody() && document.querySelector('#category-btn')""")
             if post_id is not None:
-                page.wait_for_function("""() => document.querySelector('#post-title-inp').textContent.trim()
-                    && tinymce.activeEditor.getBody().textContent.trim()""")
+                page.wait_for_function(DOM, arg={'op': 'existingReady', 'url': url})
             check(page.url == url and not self.interrupted)
             page.locator('#category-btn').click()
             page.locator('[role=option]').first.wait_for(state='attached')

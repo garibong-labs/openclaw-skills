@@ -1,5 +1,5 @@
 """Only synthetic state, media buffers, and a contract fake. No browser startup."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from datetime import datetime
 import importlib.util
@@ -537,6 +537,218 @@ for (const text of ['로딩 중', '오류가 발생했습니다', '전체 2건',
 """
         subprocess.run(['node', '-e', script, 'https://' + BLOG + '/manage/posts/'],
                        input=transport.DOM, text=True, check=True, timeout=10)
+
+    def run_editor_dom(self, checks):
+        script = r"""
+const assert = require('node:assert/strict');
+const source = require('node:fs').readFileSync(0, 'utf8');
+const url = '/fixture/editor';
+const category = process.argv[1];
+const [parent, leaf] = category.split('/');
+const text = textContent => ({nodeType: 3, textContent});
+const element = (tagName, classes, ...childNodes) => ({
+  nodeType: 1, tagName, childNodes, classList: {contains: name => classes.split(' ').includes(name)},
+  get textContent() { return this.childNodes.map(n => n.textContent).join(''); }
+});
+const labelNode = value => element('I', 'mce-txt', text(value));
+const caret = (value = '더보기') => element('I', 'mce-caret', text(value));
+const combo = value => [labelNode(value), caret()];
+const button = element('BUTTON', '');
+const attributes = {role: 'combobox', 'aria-controls': 'category-list'};
+button.getAttribute = name => attributes[name] ?? null;
+const clicks = [];
+const menu = (...labels) => labels.map(value => {
+  const option = element('DIV', '', element('SPAN', 'mce-text', text(value)));
+  option.getAttribute = name => ({role: 'option', 'aria-label': value})[name] ?? null;
+  option.click = () => clicks.push(value);
+  return option;
+});
+const options = menu(parent, '- ' + leaf);
+const title = {tagName: 'DIV', textContent: 'Fixture', dispatchEvent() {}};
+const staged = {html: '', blocks: [], tags: []};
+const editor = {
+  initialized: true, getContent: () => staged.html,
+  getBody: () => ({textContent: '', querySelector: () => null, querySelectorAll: () => []}),
+  setContent() {}, setDirty() {}, fire() {}, save() {}
+};
+const publish = {
+  textContent: '공개 발행', getAttribute: () => null, getClientRects: () => [{}],
+  click() { clicks.push('submit'); }
+};
+const dialog = {querySelectorAll: css => ({
+  'input[type=radio][value="20"]': [{checked: true}], '#publish-btn': [publish]
+})[css]};
+const entries = {
+  '#category-btn': [button], '[role=option]': options, '#post-title-inp': [title],
+  '.editor_tag .txt_tag': [], '[role=dialog]': [dialog]
+};
+const context = {
+  document: {querySelectorAll: css => entries[css]}, location: {href: url},
+  window: {tinymce: {activeEditor: editor}}, Event
+};
+const evaluate = require('node:vm').runInNewContext(source, context);
+const run = (op, args = {}) => evaluate({op, url, category, title: 'Fixture', staged, ...args});
+"""
+        subprocess.run(['node', '-e', script + checks, CATEGORY], input=transport.DOM,
+                       text=True, check=True, timeout=10)
+
+    def test_category_dom_selection_and_editor_guards(self):
+        self.run_editor_dom(r"""
+// Existing post, including the final check against a previously staged snapshot.
+for (const label of [leaf, category]) {
+  for (const nodes of [[text(label)], combo(label)]) {
+    button.childNodes = nodes;
+    assert.equal(run('category', {select: false}), true);
+    assert.equal(run('snapshot').html, staged.html);
+    assert.equal(run('submit'), true);
+    assert.deepEqual(clicks.splice(0), ['submit']);
+  }
+}
+
+// The same combined text can denote a different, literal category name.
+const literal = {select: false, category: category + '더보기'};
+entries['[role=option]'] = menu(literal.category);
+button.childNodes = combo(leaf);
+assert.equal(run('category', literal), false);
+button.childNodes = [text(leaf + '더보기')];
+assert.equal(run('category', literal), true);
+button.childNodes = combo(leaf + '더보기');
+assert.equal(run('category', literal), true);
+entries['[role=option]'] = options;
+
+// Creation starts with a placeholder. Only an explicit selection may click the option.
+button.childNodes = combo('카테고리');
+assert.equal(run('category', {select: false}), false);
+assert.equal(run('snapshot', {category: parent + '/카테고리'}), null);
+assert.equal(run('category', {select: true}), true);
+assert.deepEqual(clicks.splice(0), ['- ' + leaf]);
+title.textContent = '';
+assert.equal(run('prepare', {creating: true, body: ''}), null);
+button.childNodes = combo(leaf);
+assert.equal(run('prepare', {creating: true, body: ''}), true);
+assert.equal(run('snapshot').html, staged.html);
+assert.equal(run('submit'), true);
+assert.deepEqual(clicks.splice(0), ['submit']);
+
+for (const labels of [
+  ['Other', '- ' + leaf], [parent, '- ' + leaf, 'Other', '- ' + leaf],
+  [category, category], ['- ' + leaf], [parent, leaf], [parent, '- ' + leaf + 's']
+]) {
+  entries['[role=option]'] = menu(...labels);
+  for (const select of [false, true]) assert.equal(run('category', {select}), false);
+}
+entries['[role=option]'] = options;
+function reject(nodes) {
+  button.childNodes = nodes;
+  assert.equal(run('category', {select: false}), false, button.textContent);
+  assert.equal(run('snapshot'), null);
+  assert.equal(run('submit'), null);
+}
+for (const name of ['role', 'aria-controls']) {
+  const saved = attributes[name];
+  attributes[name] = 'other';
+  reject(combo(leaf));
+  attributes[name] = saved;
+}
+for (const nodes of [
+  [], combo('카테고리'), [caret()], [labelNode(leaf)], [text(leaf + '더보기')],
+  [text(category + '더보기')], combo(leaf + '더보기'), combo('Other/' + leaf),
+  combo(leaf + 's'), combo('X' + leaf), [text(leaf), text('더보기')], [text(leaf), caret()],
+  [labelNode(leaf), caret('더보기!')], [labelNode(leaf), caret(' 더보기')],
+  [...combo(leaf), text('extra')], [...combo(leaf), caret()], [labelNode(leaf), ...combo(leaf)],
+  [labelNode('Other'), ...combo(leaf)], [caret(), labelNode(leaf)],
+  [element('SPAN', 'mce-txt', text(leaf)), caret()], [labelNode(leaf), element('I', 'other', text('더보기'))],
+  [element('I', 'mce-txt mce-caret', text(leaf)), caret()],
+  [labelNode(leaf), element('I', 'mce-caret mce-txt', text('더보기'))],
+  [element('I', 'mce-txt', labelNode(leaf)), caret()], [labelNode(leaf), element('I', 'mce-caret', caret())]
+]) reject(nodes);
+assert.deepEqual(clicks, []);
+""")
+
+    def test_existing_editor_wait_uses_live_title_probe(self):
+        browser = transport.Browser(dict(request(), action='update', postId='42'), None, None, PORT)
+        url = browser.editor_url('42')
+        page = Mock(url=url)
+        page.goto.return_value = Mock(status=200, url=url)
+        with patch.object(browser, 'tab', return_value=nullcontext(page)), browser.editor('42'):
+            page.wait_for_function.assert_called_with(transport.DOM, arg={'op': 'existingReady', 'url': url})
+
+    def test_title_dom_live_textarea_value_and_native_create(self):
+        self.run_editor_dom(r"""
+button.childNodes = combo(leaf);
+const events = [];
+class HTMLTextAreaElement {
+  get value() { return this.live; }
+  set value(value) { this.live = value; }
+  dispatchEvent(event) { events.push([event.type, event.bubbles, this.value]); }
+}
+context.HTMLTextAreaElement = HTMLTextAreaElement;
+const area = new HTMLTextAreaElement();
+area.tagName = 'TEXTAREA';
+// An instance setter must not intercept the native write. textContent stays at the initial text.
+Object.defineProperty(area, 'value', {
+  get() { return this.live; },
+  set() { throw Error('instance setter'); }
+});
+entries['#post-title-inp'] = [area];
+const body = editor.getBody();
+editor.getBody = () => body;
+const writes = [];
+editor.setContent = value => writes.push(value);
+const create = {creating: true, body: 'created'};
+const update = {creating: false, baseline: staged, body: 'updated'};
+const ready = () => evaluate({op: 'existingReady', url});
+
+body.textContent = 'existing';
+area.textContent = '';
+area.live = 'Fixture';
+assert.equal(ready(), true);
+assert.equal(run('prepare', update), true);
+assert.equal(run('snapshot').html, staged.html);
+assert.equal(run('submit'), true);
+assert.deepEqual(clicks.splice(0), ['submit']);
+assert.deepEqual(writes.splice(0), ['updated']);
+
+area.textContent = 'Fixture';
+for (const live of ['', 'manual', 'Fixture ']) {
+  area.live = live;
+  assert.equal(ready(), Boolean(live));
+  assert.equal(run('prepare', update), false);
+  assert.equal(run('snapshot'), null);
+  assert.equal(run('submit'), null);
+}
+assert.deepEqual(clicks, []);
+assert.deepEqual(writes, []);
+
+body.textContent = '';
+area.textContent = '';
+area.live = 'manual';
+assert.equal(ready(), false);
+assert.equal(run('prepare', create), false);
+assert.equal(area.value, 'manual');
+assert.deepEqual(events, []);
+area.textContent = 'stale';
+area.live = '';
+assert.equal(run('prepare', create), true);
+assert.equal(area.textContent, 'stale');
+assert.deepEqual(events, [['input', true, 'Fixture']]);
+assert.deepEqual(writes.splice(0), ['created']);
+assert.equal(run('snapshot').html, staged.html);
+
+// Re-read the live value after synchronous input handlers, before changing the body.
+area.live = '';
+area.dispatchEvent = () => { area.live = 'manual'; };
+assert.equal(run('prepare', create), false);
+assert.deepEqual(writes, []);
+
+entries['#post-title-inp'] = [title];
+body.textContent = 'existing';
+title.textContent = ' Fixture ';
+assert.equal(ready(), true);
+assert.equal(run('snapshot').html, staged.html);
+title.textContent = '';
+assert.equal(ready(), false);
+""")
 
     def test_edit_url_never_accepts_blank_or_other_id(self):
         browser = transport.Browser(dict(request(), action='update', postId='42'), None, None, PORT)
